@@ -34,10 +34,11 @@ class JarvisApp:
         self._cmd_lock = threading.Lock()
 
         self.brain = JarvisBrain()
-        self.voice_out = audio.VoiceOutput()
+        self.voice_out = audio.VoiceOutput(voice=self.brain.voice)
         self.speech_in = audio.SpeechInput() if enable_voice else None
         self.hud = HudBridge()
         self.hud.model = self.brain.model
+        self.hud.voice = self.brain.voice
         self.hud.wake_enabled = enable_voice
 
         self._wire_hud()
@@ -48,6 +49,7 @@ class JarvisApp:
         self.hud.on_stop_speaking = self.voice_out.stop
         self.hud.on_toggle_wake = self._set_wake_enabled
         self.hud.on_change_model = self._set_model
+        self.hud.on_change_voice = self._set_voice
         self.hud.on_reset_session = self._reset_session
 
     def _trigger_mic(self) -> None:
@@ -66,6 +68,17 @@ class JarvisApp:
         self.brain.set_model(model_id)
         self.hud.set_model(model_id)
         self.hud.add_message("jarvis", f"Switched model to {model_id}, sir.", meta="config")
+
+    def _set_voice(self, voice_id: str) -> None:
+        self.brain.set_voice(voice_id)
+        self.voice_out.set_voice(voice_id)
+        self.hud.set_voice(voice_id)
+        msg = f"Voice calibrated to {voice_id}, sir."
+        self.hud.add_message("jarvis", msg, meta="voice")
+        if self.enable_voice:
+            self.hud.set_state("SPEAKING", "Previewing voice...")
+            self.voice_out.speak(msg, on_level=self.hud.set_level)
+            self.hud.set_state("IDLE", "Wake word active — say 'Hey Jarvis'")
 
     def _reset_session(self) -> None:
         self.brain.reset_session()
@@ -127,12 +140,13 @@ class JarvisApp:
 
     def _voice_loop(self) -> None:
         assert self.speech_in is not None
-        self.hud.set_state("THINKING", "Loading Whisper & Hey Jarvis wake-word...")
+        self.hud.set_state("THINKING", "Loading Whisper, Kokoro voice & Hey Jarvis...")
         console.print(
-            f"[yellow]Loading Whisper ({config.WHISPER_MODEL}) & 'Hey Jarvis' wake-word "
+            f"[yellow]Loading Whisper ({config.WHISPER_MODEL}), voice ({self.voice_out.voice}) & 'Hey Jarvis' "
             f"on [cyan]{self.speech_in.device_label}[/cyan]...[/yellow]"
         )
         self.speech_in.ensure_loaded()
+        self.voice_out.ensure_loaded()
         self.hud.set_state("IDLE", "Wake word active — say 'Hey Jarvis'")
         console.print("[bold green]Voice pipeline ready.[/bold green] Say [bold cyan]'Hey Jarvis'[/bold cyan] or press [bold]Enter[/bold] to speak.")
 
@@ -275,6 +289,7 @@ def main() -> None:
     parser.add_argument("--no-hud", action="store_true", help="Disable the local WebSocket HUD server")
     parser.add_argument("--open-hud", action="store_true", help="Automatically open the HUD in Chrome on startup")
     parser.add_argument("--model", default="", help="Override Antigravity model ID (e.g. gemini-3.8-flash-low)")
+    parser.add_argument("--voice", default="", help="Override TTS voice ID (bm_george, bm_daniel, bm_lewis, piper)")
     parser.add_argument("--once", default="", help="Run a single command non-interactively and exit")
     args = parser.parse_args()
 
@@ -282,6 +297,10 @@ def main() -> None:
     if args.model:
         app.brain.set_model(args.model)
         app.hud.set_model(args.model)
+    if args.voice:
+        app.brain.set_voice(args.voice)
+        app.voice_out.set_voice(args.voice)
+        app.hud.set_voice(args.voice)
 
     if args.once:
         app.handle_command(args.once, speak_reply=not args.no_voice)

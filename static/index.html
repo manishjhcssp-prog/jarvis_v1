@@ -276,6 +276,7 @@
       <span class="pill">RAM <b id="ram">--%</b></span>
       <span class="pill">BAT <b id="bat">--</b></span>
       <select id="modelSelect" title="Antigravity Model"></select>
+      <select id="voiceSelect" title="Jarvis Voice"></select>
       <button id="wakeToggle" class="active">Wake Word: ON</button>
       <button id="resetBtn">New Session</button>
     </div>
@@ -316,6 +317,7 @@
     const chatLog = document.getElementById('chatLog');
     const cmdInput = document.getElementById('cmdInput');
     const modelSelect = document.getElementById('modelSelect');
+    const voiceSelect = document.getElementById('voiceSelect');
     const wakeToggle = document.getElementById('wakeToggle');
     const coreOrb = document.getElementById('coreOrb');
     let streamingEl = null;
@@ -378,6 +380,15 @@
           modelSelect.appendChild(opt);
         });
 
+        voiceSelect.innerHTML = '';
+        (msg.voices || []).forEach((v) => {
+          const opt = document.createElement('option');
+          opt.value = v.id;
+          opt.textContent = v.label;
+          if (v.id === msg.voice) opt.selected = true;
+          voiceSelect.appendChild(opt);
+        });
+
         chatLog.innerHTML = '';
         (msg.messages || []).forEach((m) => addMsg(m.role, m.text, m.meta));
         updateStats(msg.stats);
@@ -411,7 +422,8 @@
         wakeEnabled = !!msg.wake_enabled;
         wakeToggle.textContent = `Wake Word: ${wakeEnabled ? 'ON' : 'OFF'}`;
         wakeToggle.classList.toggle('active', wakeEnabled);
-        modelSelect.value = msg.model;
+        if (msg.model) modelSelect.value = msg.model;
+        if (msg.voice) voiceSelect.value = msg.voice;
       }
     };
 
@@ -421,6 +433,7 @@
     document.getElementById('orbTrigger').onclick = () => sendAction('mic');
     document.getElementById('resetBtn').onclick = () => sendAction('reset');
     modelSelect.onchange = () => sendAction('set_model', { model: modelSelect.value });
+    voiceSelect.onchange = () => sendAction('set_voice', { voice: voiceSelect.value });
     wakeToggle.onclick = () => sendAction('toggle_wake', { enabled: !wakeEnabled });
   </script>
 </body>

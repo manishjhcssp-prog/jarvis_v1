@@ -28,6 +28,7 @@ class JarvisBrain:
     def __init__(self) -> None:
         self.model: str = config.DEFAULT_MODEL
         self.effort: str = config.DEFAULT_EFFORT
+        self.voice: str = config.DEFAULT_VOICE
         self.conversation_id: Optional[str] = None
         self._load_session()
 
@@ -41,6 +42,8 @@ class JarvisBrain:
                 self.model = data["model"]
             if data.get("effort"):
                 self.effort = data["effort"]
+            if data.get("voice"):
+                self.voice = data["voice"]
         except Exception:
             pass
 
@@ -52,6 +55,7 @@ class JarvisBrain:
                         "conversation_id": self.conversation_id,
                         "model": self.model,
                         "effort": self.effort,
+                        "voice": self.voice,
                     },
                     indent=2,
                 ),
@@ -59,6 +63,10 @@ class JarvisBrain:
             )
         except Exception:
             pass
+
+    def set_voice(self, voice_id: str) -> None:
+        self.voice = voice_id
+        self._save_session()
 
     def set_model(self, model_id: str) -> None:
         self.model = model_id

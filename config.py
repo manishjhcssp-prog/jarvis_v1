@@ -35,9 +35,19 @@ AVAILABLE_MODELS = [
 WHISPER_MODEL = os.environ.get("JARVIS_WHISPER_MODEL", "small.en")
 WHISPER_CACHE = Path.home() / ".cache" / "whisper"
 
-# Text-to-Speech (Piper offline British male neural voice)
+# Text-to-Speech (Kokoro-82M natural neural voices + Piper ultra-fast fallback)
+DEFAULT_VOICE = os.environ.get("JARVIS_VOICE", "bm_george")
+KOKORO_REPO = os.environ.get("JARVIS_KOKORO_REPO", "hexgrad/Kokoro-82M")
+KOKORO_SPEED = float(os.environ.get("JARVIS_KOKORO_SPEED", "1.02"))
 PIPER_VOICE_PATH = MODELS_DIR / "en_GB-alan-medium.onnx"
 TTS_LENGTH_SCALE = 0.94  # slightly brisker than 1.0 for crisp Jarvis cadence
+
+AVAILABLE_VOICES = [
+    ("bm_george", "Voice: George (British · Natural)"),
+    ("bm_daniel", "Voice: Daniel (British · Crisp)"),
+    ("bm_lewis", "Voice: Lewis (British · Warm)"),
+    ("piper", "Voice: Alan (Piper · Ultra-Fast)"),
+]
 
 # Audio & Wake Word
 SAMPLE_RATE = 16000

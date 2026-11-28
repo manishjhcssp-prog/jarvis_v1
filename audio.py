@@ -5,12 +5,14 @@ from __future__ import annotations
 import collections
 import math
 import os
+import queue
 import re
 import subprocess
 import sys
 import threading
 import time
 from typing import Callable, Optional
+import warnings
 
 import numpy as np
 from scipy.signal import resample_poly
@@ -144,15 +146,43 @@ class _AdaptiveGain:
 
 
 class VoiceOutput:
-    """Interruptible offline neural TTS using Piper (with SAPI5 pyttsx3 fallback)."""
+    """Interruptible offline natural neural TTS (Kokoro-82M streaming + Piper + SAPI5 fallback)."""
 
-    def __init__(self) -> None:
+    def __init__(self, voice: str = config.DEFAULT_VOICE) -> None:
+        self.voice: str = voice
+        self._kokoro = None
+        self._kokoro_failed = False
         self._piper = None
         self._syn_config = None
         self._stop_event = threading.Event()
         self._speaking_lock = threading.Lock()
+        self._load_lock = threading.Lock()
         self._is_speaking = False
         self._load_piper()
+
+    def set_voice(self, voice_id: str) -> None:
+        self.voice = voice_id
+
+    def ensure_loaded(self) -> None:
+        """Eagerly load Kokoro-82M so first spoken response has minimal latency."""
+        if self.voice == "piper" or self._kokoro is not None or self._kokoro_failed:
+            return
+        with self._load_lock:
+            if self._kokoro is not None or self._kokoro_failed:
+                return
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    from kokoro import KPipeline
+
+                    self._kokoro = KPipeline(
+                        lang_code="b",
+                        repo_id=config.KOKORO_REPO,
+                        device="cpu",
+                    )
+            except Exception:
+                self._kokoro_failed = True
+                self._kokoro = None
 
     def _load_piper(self) -> None:
         if not config.PIPER_VOICE_PATH.exists():
@@ -207,7 +237,11 @@ class VoiceOutput:
             self._stop_event.clear()
             self._is_speaking = True
             try:
-                if self._piper is not None:
+                if self.voice != "piper":
+                    self.ensure_loaded()
+                if self.voice != "piper" and self._kokoro is not None:
+                    self._speak_kokoro(spoken, on_level=on_level)
+                elif self._piper is not None:
                     self._speak_piper(spoken, on_level=on_level)
                 else:
                     self._speak_pyttsx3(spoken)
@@ -215,6 +249,72 @@ class VoiceOutput:
                 self._is_speaking = False
                 if on_level:
                     on_level(0.0)
+
+    def _play_float_audio(
+        self,
+        stream: sd.OutputStream,
+        audio: np.ndarray,
+        sample_rate: int,
+        on_level: Optional[Callable[[float], None]],
+    ) -> None:
+        block_size = int(sample_rate * 0.04)  # 40 ms streaming blocks for fast interrupt
+        idx = 0
+        while idx < len(audio) and not self._stop_event.is_set():
+            block = audio[idx : idx + block_size]
+            if on_level:
+                rms = float(np.sqrt(np.mean(block * block))) if len(block) else 0.0
+                on_level(min(1.0, rms * 6.0))
+            stream.write(block.reshape(-1, 1))
+            idx += block_size
+
+    def _speak_kokoro(self, text: str, on_level: Optional[Callable[[float], None]] = None) -> None:
+        assert self._kokoro is not None
+        sample_rate = 24000
+        chunk_q: queue.Queue[Optional[np.ndarray]] = queue.Queue(maxsize=4)
+        voice_name = self.voice if self.voice.startswith("b") else "bm_george"
+
+        def producer() -> None:
+            try:
+                gen = self._kokoro(
+                    text,
+                    voice=voice_name,
+                    speed=config.KOKORO_SPEED,
+                    split_pattern=r"(?<=[.!?])\s+|\n+",
+                )
+                for res in gen:
+                    if self._stop_event.is_set():
+                        break
+                    raw_audio = res.audio
+                    if raw_audio is None:
+                        continue
+                    arr = (
+                        raw_audio.detach().cpu().numpy().astype(np.float32)
+                        if hasattr(raw_audio, "detach")
+                        else np.asarray(raw_audio, dtype=np.float32)
+                    )
+                    if len(arr) > 0:
+                        # Subtle tiny pause between sentences for natural phrasing
+                        pause = np.zeros(int(sample_rate * 0.08), dtype=np.float32)
+                        chunk_q.put(np.concatenate([arr, pause]))
+            except Exception:
+                pass
+            finally:
+                chunk_q.put(None)
+
+        t = threading.Thread(target=producer, daemon=True)
+        t.start()
+
+        with sd.OutputStream(samplerate=sample_rate, channels=1, dtype="float32") as stream:
+            while not self._stop_event.is_set():
+                try:
+                    arr = chunk_q.get(timeout=0.1)
+                except queue.Empty:
+                    if not t.is_alive():
+                        break
+                    continue
+                if arr is None:
+                    break
+                self._play_float_audio(stream, arr, sample_rate, on_level)
 
     def _speak_piper(self, text: str, on_level: Optional[Callable[[float], None]] = None) -> None:
         sample_rate = None
@@ -230,16 +330,8 @@ class VoiceOutput:
             return
 
         audio = np.concatenate(arrays)
-        block_size = int(sample_rate * 0.04)  # 40 ms streaming blocks for fast interrupt
-        idx = 0
         with sd.OutputStream(samplerate=sample_rate, channels=1, dtype="float32") as stream:
-            while idx < len(audio) and not self._stop_event.is_set():
-                block = audio[idx : idx + block_size]
-                if on_level:
-                    rms = float(np.sqrt(np.mean(block * block))) if len(block) else 0.0
-                    on_level(min(1.0, rms * 6.0))
-                stream.write(block.reshape(-1, 1))
-                idx += block_size
+            self._play_float_audio(stream, audio, sample_rate, on_level)
 
     def _speak_pyttsx3(self, text: str) -> None:
         try:
