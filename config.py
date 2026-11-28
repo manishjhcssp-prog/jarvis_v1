@@ -32,7 +32,7 @@ AVAILABLE_MODELS = [
 ]
 
 # Speech-to-Text (faster-whisper)
-WHISPER_MODEL = os.environ.get("JARVIS_WHISPER_MODEL", "tiny")
+WHISPER_MODEL = os.environ.get("JARVIS_WHISPER_MODEL", "small.en")
 WHISPER_CACHE = Path.home() / ".cache" / "whisper"
 
 # Text-to-Speech (Piper offline British male neural voice)
@@ -41,11 +41,12 @@ TTS_LENGTH_SCALE = 0.94  # slightly brisker than 1.0 for crisp Jarvis cadence
 
 # Audio & Wake Word
 SAMPLE_RATE = 16000
-WAKE_CHUNK_SAMPLES = 1280  # 80 ms frames required by OpenWakeWord
-WAKEWORD_THRESHOLD = float(os.environ.get("JARVIS_WAKE_THRESHOLD", "0.45"))
-SILENCE_STOP_SECONDS = 1.05
-MAX_RECORD_SECONDS = 18.0
-MIN_SPEECH_RMS = 0.012
+WAKE_CHUNK_SAMPLES = 1280  # 80 ms frames required by OpenWakeWord (2 * 640 for Silero VAD)
+WAKEWORD_THRESHOLD = float(os.environ.get("JARVIS_WAKE_THRESHOLD", "0.22"))
+VAD_SPEECH_THRESHOLD = float(os.environ.get("JARVIS_VAD_THRESHOLD", "0.42"))
+SILENCE_STOP_SECONDS = 1.1
+MAX_RECORD_SECONDS = 20.0
+MIN_SPEECH_RMS = 0.0025
 
 # Web HUD Server
 HUD_HOST = "127.0.0.1"

@@ -128,7 +128,10 @@ class JarvisApp:
     def _voice_loop(self) -> None:
         assert self.speech_in is not None
         self.hud.set_state("THINKING", "Loading Whisper & Hey Jarvis wake-word...")
-        console.print("[yellow]Loading local Whisper STT and 'Hey Jarvis' wake-word...[/yellow]")
+        console.print(
+            f"[yellow]Loading Whisper ({config.WHISPER_MODEL}) & 'Hey Jarvis' wake-word "
+            f"on [cyan]{self.speech_in.device_label}[/cyan]...[/yellow]"
+        )
         self.speech_in.ensure_loaded()
         self.hud.set_state("IDLE", "Wake word active — say 'Hey Jarvis'")
         console.print("[bold green]Voice pipeline ready.[/bold green] Say [bold cyan]'Hey Jarvis'[/bold cyan] or press [bold]Enter[/bold] to speak.")
@@ -137,18 +140,25 @@ class JarvisApp:
             self.voice_out.speak("Jarvis systems are online, sir.")
 
         while not self.stop_event.is_set():
-            reason = self.speech_in.wait_for_wakeword(
+            reason, inline_cmd = self.speech_in.wait_for_wakeword(
                 stop_event=self.stop_event,
                 trigger_event=self.trigger_mic_event,
                 pause_event=self.pause_wake_event,
                 on_level=self.hud.set_level,
+                on_debug=lambda msg: console.print(f"[dim]  · {msg}[/dim]"),
             )
             if reason == "stop" or self.stop_event.is_set():
                 break
 
+            if reason == "command" and inline_cmd:
+                audio.play_chime("done", blocking=False)
+                self.handle_command(inline_cmd, speak_reply=True)
+                time.sleep(0.35)
+                continue
+
             self.voice_out.stop()
             self.hud.set_state("LISTENING", "Listening for command...")
-            audio.play_chime("wake")
+            audio.play_chime("wake", blocking=False)
 
             pcm = self.speech_in.record_utterance(
                 stop_event=self.stop_event,
@@ -161,12 +171,18 @@ class JarvisApp:
             self.hud.set_state("THINKING", "Transcribing speech...")
             transcript = self.speech_in.transcribe(pcm)
             if not transcript:
-                audio.play_chime("error")
+                audio.play_chime("error", blocking=False)
                 self.hud.set_state("IDLE", "Could not catch that — say 'Hey Jarvis'")
                 continue
 
-            audio.play_chime("done")
+            # Strip accidental "Hey Jarvis" prefix if user repeated it after chime
+            m = audio.WAKE_PHRASE_RE.match(transcript)
+            if m and len(m.group(1).strip()) >= 2:
+                transcript = m.group(1).strip()
+
+            audio.play_chime("done", blocking=False)
             self.handle_command(transcript, speak_reply=True)
+            time.sleep(0.35)
 
     def _console_loop(self) -> None:
         console.print(

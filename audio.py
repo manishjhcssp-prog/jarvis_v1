@@ -1,18 +1,39 @@
-"""Audio pipeline for J.A.R.V.I.S.: wake-word, VAD speech capture, Whisper STT, and Piper TTS."""
+"""Audio pipeline for J.A.R.V.I.S.: WASAPI capture, Silero VAD, hybrid wake-word, Whisper STT, and Piper TTS."""
 
 from __future__ import annotations
 
 import collections
+import math
 import os
 import re
+import subprocess
+import sys
 import threading
 import time
 from typing import Callable, Optional
 
 import numpy as np
+from scipy.signal import resample_poly
 import sounddevice as sd
 
 import config
+
+WAKE_PHRASE_RE = re.compile(
+    r"^\s*(?:hey|hi|ok|okay|yo|hello)?[\s,]*(?:jarvis|jarvish|jarves|charvis|gervis|jervis)\b[\s,.:!?-]*(.*)$",
+    re.IGNORECASE,
+)
+
+WHISPER_HALLUCINATIONS = {
+    "",
+    ".",
+    "you",
+    "thank you",
+    "thank you.",
+    "thanks for watching",
+    "thanks for watching.",
+    "bye",
+    "bye.",
+}
 
 
 def _cosine_tone(freq_hz: float, duration_s: float, sample_rate: int = 24000, amp: float = 0.14) -> np.ndarray:
@@ -21,19 +42,19 @@ def _cosine_tone(freq_hz: float, duration_s: float, sample_rate: int = 24000, am
     return (amp * env * np.sin(2.0 * np.pi * freq_hz * t)).astype(np.float32)
 
 
-def play_chime(kind: str = "wake") -> None:
+def play_chime(kind: str = "wake", blocking: bool = False) -> None:
     """Play a subtle synthesized sci-fi feedback tone."""
     sr = 24000
     try:
         if kind == "wake":
-            audio = np.concatenate([_cosine_tone(587.33, 0.075, sr, 0.14), _cosine_tone(880.0, 0.11, sr, 0.15)])
+            audio = np.concatenate([_cosine_tone(587.33, 0.065, sr, 0.13), _cosine_tone(880.0, 0.095, sr, 0.14)])
         elif kind == "done":
-            audio = np.concatenate([_cosine_tone(783.99, 0.06, sr, 0.10), _cosine_tone(659.25, 0.09, sr, 0.10)])
+            audio = np.concatenate([_cosine_tone(783.99, 0.055, sr, 0.09), _cosine_tone(659.25, 0.08, sr, 0.09)])
         elif kind == "error":
-            audio = np.concatenate([_cosine_tone(329.63, 0.09, sr, 0.14), _cosine_tone(246.94, 0.13, sr, 0.14)])
+            audio = np.concatenate([_cosine_tone(329.63, 0.08, sr, 0.13), _cosine_tone(246.94, 0.11, sr, 0.13)])
         else:
-            audio = _cosine_tone(660.0, 0.08, sr, 0.10)
-        sd.play(audio, samplerate=sr, blocking=True)
+            audio = _cosine_tone(660.0, 0.07, sr, 0.09)
+        sd.play(audio, samplerate=sr, blocking=blocking)
     except Exception:
         pass
 
@@ -52,6 +73,76 @@ def clean_text_for_speech(text: str) -> str:
     return cleaned
 
 
+def _pick_input_config() -> tuple[Optional[int], int, int, str]:
+    """Select the cleanest microphone device (preferring Windows WASAPI native rate over muffled MME)."""
+    try:
+        default_in = sd.default.device[0]
+        if default_in is None or default_in < 0:
+            return None, config.SAMPLE_RATE, 1, "default"
+
+        default_info = sd.query_devices(default_in)
+        base_prefix = str(default_info["name"]).split("(")[0].strip().lower()
+
+        hostapis = sd.query_hostapis()
+        wasapi_idx = next((idx for idx, api in enumerate(hostapis) if "WASAPI" in api["name"]), None)
+
+        if wasapi_idx is not None:
+            for idx, dev in enumerate(sd.query_devices()):
+                if (
+                    dev["hostapi"] == wasapi_idx
+                    and dev["max_input_channels"] > 0
+                    and base_prefix in dev["name"].lower()
+                ):
+                    sr = int(round(dev["default_samplerate"])) or 48000
+                    ch = min(2, int(dev["max_input_channels"]))
+                    # Verify stream actually opens
+                    with sd.InputStream(device=idx, samplerate=sr, channels=ch, dtype="float32"):
+                        pass
+                    return idx, sr, ch, f"{dev['name']} (WASAPI {sr}Hz)"
+
+        sr = int(round(default_info["default_samplerate"])) or config.SAMPLE_RATE
+        return int(default_in), sr, 1, f"{default_info['name']} ({sr}Hz)"
+    except Exception:
+        return None, config.SAMPLE_RATE, 1, "default (16000Hz)"
+
+
+def _resample_to_16k(mono_float: np.ndarray, orig_sr: int) -> np.ndarray:
+    if orig_sr == config.SAMPLE_RATE or len(mono_float) == 0:
+        return mono_float.astype(np.float32, copy=False)
+    g = math.gcd(config.SAMPLE_RATE, orig_sr)
+    up = config.SAMPLE_RATE // g
+    down = orig_sr // g
+    return resample_poly(mono_float, up, down).astype(np.float32)
+
+
+def _normalize_for_whisper(audio: np.ndarray) -> np.ndarray:
+    if len(audio) == 0:
+        return audio
+    centered = audio - float(np.mean(audio))
+    peak = float(np.max(np.abs(centered)))
+    if peak < 1e-4:
+        return centered
+    gain = min(35.0, 0.80 / peak)
+    return np.clip(centered * gain, -0.98, 0.98).astype(np.float32)
+
+
+class _AdaptiveGain:
+    """Smooth AGC to bring quiet laptop microphones into OpenWakeWord / VAD optimal range."""
+
+    def __init__(self, target_rms: float = 0.09, max_gain: float = 28.0) -> None:
+        self.target_rms = target_rms
+        self.max_gain = max_gain
+        self.gain = 4.0
+
+    def process_to_int16(self, frame_f32: np.ndarray) -> np.ndarray:
+        rms = float(np.sqrt(np.mean(frame_f32 * frame_f32)))
+        if rms > 0.0012:
+            desired = max(1.0, min(self.max_gain, self.target_rms / rms))
+            self.gain = 0.82 * self.gain + 0.18 * desired
+        boosted = np.clip(frame_f32 * self.gain, -0.95, 0.95)
+        return (boosted * 32767.0).astype(np.int16)
+
+
 class VoiceOutput:
     """Interruptible offline neural TTS using Piper (with SAPI5 pyttsx3 fallback)."""
 
@@ -66,7 +157,6 @@ class VoiceOutput:
     def _load_piper(self) -> None:
         if not config.PIPER_VOICE_PATH.exists():
             try:
-                import subprocess, sys
                 subprocess.run(
                     [
                         sys.executable,
@@ -164,27 +254,28 @@ class VoiceOutput:
 
 
 class SpeechInput:
-    """Wake-word listener (OpenWakeWord) + VAD recorder + Whisper STT."""
+    """WASAPI mic capture + Silero VAD + hybrid OpenWakeWord/Whisper wake + Faster-Whisper STT."""
 
     def __init__(self) -> None:
         self._whisper = None
         self._oww = None
+        self._vad = None
         self._wake_model_key: Optional[str] = None
         self._load_lock = threading.Lock()
+        self.device_idx, self.native_sr, self.native_ch, self.device_label = _pick_input_config()
 
     def ensure_loaded(self) -> None:
         with self._load_lock:
             if self._whisper is None:
                 from faster_whisper import WhisperModel
 
-                local_only = config.WHISPER_CACHE.exists()
                 try:
                     self._whisper = WhisperModel(
                         config.WHISPER_MODEL,
                         device="cpu",
                         compute_type="int8",
                         download_root=str(config.WHISPER_CACHE),
-                        local_files_only=local_only,
+                        local_files_only=True,
                     )
                 except Exception:
                     self._whisper = WhisperModel(
@@ -194,9 +285,10 @@ class SpeechInput:
                         download_root=str(config.WHISPER_CACHE),
                     )
 
-            if self._oww is None:
+            if self._oww is None or self._vad is None:
                 import openwakeword
                 from openwakeword.model import Model
+                from openwakeword.vad import VAD
 
                 models_dir = os.path.join(os.path.dirname(openwakeword.__file__), "resources", "models")
                 jarvis_onnx = os.path.join(models_dir, "hey_jarvis_v0.1.onnx")
@@ -205,6 +297,12 @@ class SpeechInput:
                 else:
                     self._oww = Model(wakeword_models=["hey_jarvis"], inference_framework="onnx")
                 self._wake_model_key = next(iter(self._oww.models.keys()))
+                self._vad = VAD()
+
+    def _read_16k_frame(self, stream: sd.InputStream, native_chunk: int) -> np.ndarray:
+        raw, _ = stream.read(native_chunk)
+        mono = raw.mean(axis=1) if raw.shape[1] > 1 else raw[:, 0]
+        return _resample_to_16k(mono.astype(np.float32, copy=False), self.native_sr)
 
     def wait_for_wakeword(
         self,
@@ -212,105 +310,175 @@ class SpeechInput:
         trigger_event: threading.Event,
         pause_event: threading.Event,
         on_level: Optional[Callable[[float], None]] = None,
-    ) -> str:
-        """Block until wake word is heard ('wake'), manual trigger fires ('manual'), or stop ('stop')."""
+        on_debug: Optional[Callable[[str], None]] = None,
+    ) -> tuple[str, Optional[str]]:
+        """
+        Listen until wake word or manual trigger fires.
+        Returns:
+          ("wake", None)       - wake phrase detected; proceed to record_utterance()
+          ("command", text)    - one-breath "Hey Jarvis, <cmd>" captured directly
+          ("manual", None)     - HUD/Enter push-to-talk triggered
+          ("stop", None)       - shutdown requested
+        """
         self.ensure_loaded()
-        assert self._oww is not None and self._wake_model_key is not None
-        self._oww.reset()
+        assert self._oww is not None and self._vad is not None and self._wake_model_key is not None
+
+        native_chunk = max(1, int(round(config.WAKE_CHUNK_SAMPLES * self.native_sr / config.SAMPLE_RATE)))
+        agc = _AdaptiveGain()
 
         while not stop_event.is_set():
             if trigger_event.is_set():
                 trigger_event.clear()
-                return "manual"
+                return "manual", None
 
             if pause_event.is_set():
                 time.sleep(0.08)
                 continue
 
-            triggered = False
+            self._oww.reset()
+            self._vad.reset_states()
+
+            pre_roll = collections.deque(maxlen=7)  # ~560 ms pre-roll
+            vad_history = collections.deque(maxlen=6)
+            speech_frames: list[np.ndarray] = []
+            speech_active = False
+            speech_chunks = 0
+            silence_chunks = 0
+
             with sd.InputStream(
-                samplerate=config.SAMPLE_RATE,
-                channels=1,
-                dtype="int16",
-                blocksize=config.WAKE_CHUNK_SAMPLES,
+                device=self.device_idx,
+                samplerate=self.native_sr,
+                channels=self.native_ch,
+                dtype="float32",
+                blocksize=native_chunk,
             ) as stream:
                 while not stop_event.is_set() and not pause_event.is_set():
                     if trigger_event.is_set():
                         trigger_event.clear()
-                        return "manual"
+                        return "manual", None
 
-                    chunk, _ = stream.read(config.WAKE_CHUNK_SAMPLES)
-                    pcm = chunk[:, 0]
+                    frame_f32 = self._read_16k_frame(stream, native_chunk)
+                    rms = float(np.sqrt(np.mean(frame_f32 * frame_f32)))
                     if on_level:
-                        rms = float(np.sqrt(np.mean((pcm.astype(np.float32) / 32768.0) ** 2)))
-                        on_level(min(1.0, rms * 10.0))
+                        on_level(min(1.0, rms * 8.0))
 
-                    scores = self._oww.predict(pcm)
-                    score = float(scores.get(self._wake_model_key, 0.0))
-                    if score >= config.WAKEWORD_THRESHOLD:
+                    pcm_i16 = agc.process_to_int16(frame_f32)
+                    # Silero VAD works on multiples of 640 samples (1280 = 2 * 640)
+                    vad_n = (len(pcm_i16) // 640) * 640
+                    vad_prob = float(self._vad.predict(pcm_i16[:vad_n], frame_size=640)) if vad_n >= 640 else 0.0
+                    vad_history.append(vad_prob)
+
+                    # Pad/trim to exact 1280 samples for OpenWakeWord
+                    oww_pcm = pcm_i16[:1280] if len(pcm_i16) >= 1280 else np.pad(pcm_i16, (0, 1280 - len(pcm_i16)))
+                    scores = self._oww.predict(oww_pcm)
+                    oww_score = float(scores.get(self._wake_model_key, 0.0))
+
+                    # Path 1: Fast OpenWakeWord trigger (gated by recent voice activity to prevent false fan triggers)
+                    if oww_score >= config.WAKEWORD_THRESHOLD and max(vad_history) >= 0.22:
                         self._oww.reset()
-                        triggered = True
-                        break
+                        if on_debug:
+                            on_debug(f"Wake word triggered (oww={oww_score:.2f}, vad={max(vad_history):.2f})")
+                        if on_level:
+                            on_level(0.0)
+                        return "wake", None
 
-            if triggered:
-                if on_level:
-                    on_level(0.0)
-                return "wake"
+                    # Path 2: Silero-VAD segment capture -> Whisper fallback wake check
+                    is_voice = vad_prob >= config.VAD_SPEECH_THRESHOLD and rms >= config.MIN_SPEECH_RMS
+                    if not speech_active:
+                        pre_roll.append(frame_f32)
+                        if is_voice:
+                            speech_active = True
+                            speech_frames = list(pre_roll)
+                            speech_chunks = 1
+                            silence_chunks = 0
+                    else:
+                        speech_frames.append(frame_f32)
+                        if is_voice:
+                            speech_chunks += 1
+                            silence_chunks = 0
+                        else:
+                            silence_chunks += 1
 
-        return "stop"
+                        # End of idle utterance (after >= 0.72s silence or max 6.5s) -> check if it started with "Hey Jarvis"
+                        if (silence_chunks >= 9) or len(speech_frames) >= 82:
+                            segment = np.concatenate(speech_frames)
+                            speech_active = False
+                            speech_frames = []
+                            min_speech = speech_chunks >= 4  # at least ~320 ms voiced speech
+                            speech_chunks = 0
+                            silence_chunks = 0
+
+                            if min_speech:
+                                text = self.transcribe(segment)
+                                if on_debug and text:
+                                    on_debug(f"Heard: {text!r} (oww={oww_score:.2f})")
+                                match = WAKE_PHRASE_RE.match(text)
+                                if match:
+                                    trailing = match.group(1).strip()
+                                    if on_level:
+                                        on_level(0.0)
+                                    if len(trailing) >= 3:
+                                        return "command", trailing
+                                    return "wake", None
+
+        return "stop", None
 
     def record_utterance(
         self,
         stop_event: threading.Event,
         on_level: Optional[Callable[[float], None]] = None,
         max_seconds: float = config.MAX_RECORD_SECONDS,
-        initial_wait_seconds: float = 4.5,
+        initial_wait_seconds: float = 5.5,
     ) -> Optional[np.ndarray]:
-        """Record a single spoken command with automatic end-of-speech detection."""
-        chunk_samples = 512  # 32 ms at 16 kHz
-        chunk_sec = chunk_samples / config.SAMPLE_RATE
-        pre_roll = collections.deque(maxlen=int(0.35 / chunk_sec))
-        recorded: list[np.ndarray] = []
+        """Record a spoken command using Silero VAD + RMS energy for crisp endpoints."""
+        self.ensure_loaded()
+        assert self._vad is not None
+        self._vad.reset_states()
 
-        # Calibrate ambient noise briefly (180 ms)
-        noise_samples = []
+        chunk_16k = 1280  # 80 ms frames -> exact 2x640 Silero VAD frames
+        chunk_sec = chunk_16k / config.SAMPLE_RATE
+        native_chunk = max(1, int(round(chunk_16k * self.native_sr / config.SAMPLE_RATE)))
+
+        pre_roll = collections.deque(maxlen=7)  # ~560 ms pre-roll
+        recorded: list[np.ndarray] = []
+        agc = _AdaptiveGain()
+
         speech_started = False
+        voiced_frames = 0
         silence_elapsed = 0.0
         elapsed = 0.0
 
         with sd.InputStream(
-            samplerate=config.SAMPLE_RATE,
-            channels=1,
+            device=self.device_idx,
+            samplerate=self.native_sr,
+            channels=self.native_ch,
             dtype="float32",
-            blocksize=chunk_samples,
+            blocksize=native_chunk,
         ) as stream:
             while elapsed < max_seconds and not stop_event.is_set():
-                data, _ = stream.read(chunk_samples)
-                frame = data[:, 0].copy()
-                rms = float(np.sqrt(np.mean(frame * frame)))
+                frame_f32 = self._read_16k_frame(stream, native_chunk)
+                rms = float(np.sqrt(np.mean(frame_f32 * frame_f32)))
                 if on_level:
-                    on_level(min(1.0, rms * 12.0))
+                    on_level(min(1.0, rms * 8.0))
 
-                if elapsed < 0.18:
-                    noise_samples.append(rms)
-                    pre_roll.append(frame)
-                    elapsed += chunk_sec
-                    continue
-
-                ambient = float(np.median(noise_samples)) if noise_samples else 0.005
-                threshold = max(config.MIN_SPEECH_RMS, ambient * 2.4)
+                pcm_i16 = agc.process_to_int16(frame_f32)
+                vad_n = (len(pcm_i16) // 640) * 640
+                vad_prob = float(self._vad.predict(pcm_i16[:vad_n], frame_size=640)) if vad_n >= 640 else 0.0
+                is_voice = vad_prob >= 0.35 or rms >= 0.015
 
                 if not speech_started:
-                    pre_roll.append(frame)
-                    if rms >= threshold:
+                    pre_roll.append(frame_f32)
+                    if vad_prob >= config.VAD_SPEECH_THRESHOLD and rms >= config.MIN_SPEECH_RMS:
                         speech_started = True
+                        voiced_frames = 1
                         recorded.extend(pre_roll)
                         silence_elapsed = 0.0
                     elif elapsed >= initial_wait_seconds:
                         break
                 else:
-                    recorded.append(frame)
-                    if rms >= threshold * 0.75:
+                    recorded.append(frame_f32)
+                    if is_voice:
+                        voiced_frames += 1
                         silence_elapsed = 0.0
                     else:
                         silence_elapsed += chunk_sec
@@ -322,7 +490,7 @@ class SpeechInput:
         if on_level:
             on_level(0.0)
 
-        if not recorded:
+        if not recorded or voiced_frames < 3:
             return None
         audio = np.concatenate(recorded)
         if len(audio) < int(config.SAMPLE_RATE * 0.35):
@@ -330,13 +498,21 @@ class SpeechInput:
         return audio
 
     def transcribe(self, audio: np.ndarray) -> str:
-        """Transcribe 16 kHz float32 audio into English text."""
+        """Normalize audio and transcribe 16 kHz float32 audio with Faster-Whisper."""
         self.ensure_loaded()
         assert self._whisper is not None
+
+        norm = _normalize_for_whisper(audio)
         segments, _ = self._whisper.transcribe(
-            audio,
+            norm,
             language="en",
-            beam_size=1,
-            vad_filter=True,
+            beam_size=5,
+            best_of=5,
+            vad_filter=False,
+            condition_on_previous_text=False,
+            initial_prompt="Hey Jarvis. Open Chrome, YouTube, VS Code, Browsentic, system status, volume.",
         )
-        return " ".join(seg.text.strip() for seg in segments).strip()
+        text = " ".join(seg.text.strip() for seg in segments).strip()
+        if text.lower().strip(" .,!?") in WHISPER_HALLUCINATIONS:
+            return ""
+        return text
