@@ -20,6 +20,8 @@ AGY_BIN = os.environ.get("JARVIS_AGY_BIN") or shutil.which("agy") or str(_DEFAUL
 DEFAULT_MODEL = os.environ.get("JARVIS_MODEL", "gemini-3.8-flash-low")
 DEFAULT_EFFORT = os.environ.get("JARVIS_EFFORT", "low")
 AGY_TIMEOUT_SECONDS = int(os.environ.get("JARVIS_AGY_TIMEOUT", "180"))
+MAX_SESSION_TURNS = int(os.environ.get("JARVIS_MAX_SESSION_TURNS", "8"))
+MAX_SESSION_TOKENS = int(os.environ.get("JARVIS_MAX_SESSION_TOKENS", "40000"))
 
 AVAILABLE_MODELS = [
     ("gemini-3.8-flash-low", "Gemini 3.8 Flash (Low · Fastest)"),

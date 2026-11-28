@@ -11,17 +11,17 @@ import system_actions
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "get_system_status",
-        "description": "Get live Windows PC metrics: CPU %, RAM usage, disk free space, battery level, uptime, active window title, and local time.",
+        "description": "Get CPU, RAM, disk, battery, uptime, active window, and time.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
         "name": "control_volume",
-        "description": "Control Windows master audio volume.",
+        "description": "Control Windows master volume.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {"type": "string", "enum": ["up", "down", "mute", "unmute", "set"]},
-                "level": {"type": "integer", "minimum": 0, "maximum": 100, "description": "Target volume percentage when action is 'set'."},
+                "level": {"type": "integer", "minimum": 0, "maximum": 100},
                 "steps": {"type": "integer", "minimum": 1, "maximum": 25, "default": 5},
             },
             "required": ["action"],
@@ -29,7 +29,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "media_control",
-        "description": "Control active media playback (Spotify, YouTube, browser audio).",
+        "description": "Control media playback.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -40,7 +40,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "open_application",
-        "description": "Launch a Windows desktop app by name or path (e.g. chrome, vscode, spotify, notepad, calc, explorer, terminal, whatsapp, settings).",
+        "description": "Launch a Windows app by name or path.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -51,7 +51,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "open_url",
-        "description": "Open a URL in the default web browser.",
+        "description": "Open a URL in the default browser.",
         "inputSchema": {
             "type": "object",
             "properties": {"url": {"type": "string"}},
@@ -60,7 +60,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "manage_window",
-        "description": "List open desktop windows or focus/minimize/maximize/close a window matching title_query.",
+        "description": "List, focus, minimize, maximize, or close windows.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -72,7 +72,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "clipboard",
-        "description": "Read or set the Windows clipboard text.",
+        "description": "Read or set clipboard text.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -84,7 +84,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "take_screenshot",
-        "description": "Capture the current Windows desktop screen to a PNG file and return its path.",
+        "description": "Capture desktop screenshot to PNG.",
         "inputSchema": {
             "type": "object",
             "properties": {"filename": {"type": "string", "default": ""}},
@@ -92,12 +92,24 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "lock_screen",
-        "description": "Lock the Windows workstation immediately.",
+        "description": "Lock the Windows PC.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
+        "name": "power_control",
+        "description": "Shutdown, restart, sleep, or cancel shutdown.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["shutdown", "restart", "sleep", "cancel"]},
+                "delay_seconds": {"type": "integer", "minimum": 0, "maximum": 300, "default": 3},
+            },
+            "required": ["action"],
+        },
+    },
+    {
         "name": "remember_fact",
-        "description": "Save a persistent preference, note, or personal fact for Jarvis to recall later.",
+        "description": "Save a persistent fact or preference.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -109,7 +121,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "recall_facts",
-        "description": "Retrieve saved persistent facts or preferences.",
+        "description": "Retrieve saved facts or preferences.",
         "inputSchema": {
             "type": "object",
             "properties": {"query": {"type": "string", "default": ""}},
@@ -127,6 +139,7 @@ DISPATCH: dict[str, Callable[..., dict[str, Any]]] = {
     "clipboard": system_actions.clipboard,
     "take_screenshot": system_actions.take_screenshot,
     "lock_screen": lambda **kw: system_actions.lock_screen(),
+    "power_control": system_actions.power_control,
     "remember_fact": system_actions.remember_fact,
     "recall_facts": system_actions.recall_facts,
 }
