@@ -97,7 +97,8 @@ class JarvisBrain:
 
     def try_local_command(self, text: str) -> Optional[BrainReply]:
         """Handle ultra-fast deterministic PC commands locally with zero token usage."""
-        q = text.strip().lower().rstrip("?.!")
+        raw_clean = text.strip().rstrip("?.!")
+        q = raw_clean.lower()
         words = q.split()
         if not q:
             return None
@@ -119,11 +120,86 @@ class JarvisBrain:
             if fresh and q in {"no", "no sir", "cancel", "abort", "stop", "never mind", "nevermind", "dont", "don't"}:
                 return BrainReply(text=f"{pending.title()} cancelled, sir.", source="local")
 
-        if len(words) > 9:
+        if len(words) > 22:
             return None
 
         # Only trigger fast-path for single-intent phrases (avoid intercepting compound requests)
         if any(sep in q for sep in (" and ", " then ", " after ", " also ")):
+            return None
+
+        # Natural memory save/recall/forget (0 tokens, up to 22 words)
+        rem_kv = re.fullmatch(r"(?:please\s+)?remember(?:\s+that)?\s+(?:my\s+)?(.+?)\s+(?:is|are)\s+(.+)", raw_clean, re.IGNORECASE)
+        if rem_kv:
+            key, val = rem_kv.group(1).strip().lower(), rem_kv.group(2).strip()
+            if key and val:
+                system_actions.remember_fact(key, val)
+                return BrainReply(text=f"Noted, sir. I will remember your {key} is {val}.", source="local")
+
+        my_kv = re.fullmatch(r"my\s+([a-z0-9\s]{2,40}?)\s+(?:is|are)\s+(.+)", raw_clean, re.IGNORECASE)
+        if my_kv:
+            key, val = my_kv.group(1).strip().lower(), my_kv.group(2).strip()
+            # Avoid hijacking questions or system status phrases
+            if key and val and not key.startswith(("pc ", "computer ", "laptop ", "system ", "screen ", "volume ", "mic ", "microphone ")):
+                system_actions.remember_fact(key, val)
+                return BrainReply(text=f"Got it, sir. I've saved your {key} as {val}.", source="local")
+
+        rem_note = re.fullmatch(r"(?:please\s+)?remember(?:\s+that)?\s+i\s+(.+)", raw_clean, re.IGNORECASE)
+        if rem_note:
+            note = rem_note.group(1).strip()
+            if note:
+                system_actions.remember_fact(f"note ({note[:24].lower()})", f"User {note}")
+                return BrainReply(text=f"Understood, sir. I will remember that you {note}.", source="local")
+
+        like_match = re.fullmatch(r"i\s+(?:really\s+)?(like|love|prefer)\s+(.+)", raw_clean, re.IGNORECASE)
+        if like_match:
+            thing = like_match.group(2).strip()
+            if thing and len(words) <= 10:
+                existing = system_actions.recall_facts("likes").get("facts", {}).get("likes", "")
+                items = [x.strip() for x in existing.split(",") if x.strip()] if existing else []
+                if thing.lower() not in [x.lower() for x in items]:
+                    items.append(thing)
+                system_actions.remember_fact("likes", ", ".join(items))
+                return BrainReply(text=f"Noted, sir. I'll remember you {like_match.group(1).lower()} {thing}.", source="local")
+
+        ask_my = re.fullmatch(r"(?:what(?:'s| is| are)|tell me)\s+(?:my\s+)(.+)", q)
+        if ask_my:
+            key = ask_my.group(1).strip()
+            if key not in {"time", "date", "cpu", "ram", "battery", "system status", "clipboard", "ip", "ip address"}:
+                facts = system_actions.recall_facts(key).get("facts") or {}
+                if facts:
+                    if len(facts) == 1:
+                        k, v = next(iter(facts.items()))
+                        return BrainReply(text=f"Your {k} is {v}, sir.", source="local")
+                    summary = "; ".join(f"{k}: {v}" for k, v in list(facts.items())[:5])
+                    return BrainReply(text=f"Here is what I have saved: {summary}.", source="local")
+
+        if q in {"who am i", "what is my name", "whats my name"}:
+            facts = system_actions.recall_facts("name").get("facts") or {}
+            if facts:
+                name_val = next(iter(facts.values()))
+                return BrainReply(text=f"You are {name_val}, sir.", source="local")
+
+        if q in {"what do you remember", "what do you know about me", "recall facts", "show memory", "show my data", "my facts", "my memory"}:
+            facts = system_actions.recall_facts().get("facts") or {}
+            if not facts:
+                return BrainReply(text="I have no saved facts yet, sir.", source="local")
+            summary = "; ".join(f"{k}: {v}" for k, v in list(facts.items())[:8])
+            return BrainReply(text=f"Here is what I remember: {summary}.", source="local")
+
+        if q in {"clear all memory", "forget everything", "erase memory", "wipe memory"}:
+            system_actions.forget_fact("*")
+            return BrainReply(text="All saved personal memory has been cleared, sir.", source="local")
+
+        forget_match = re.fullmatch(r"(?:forget|delete|remove)\s+(?:my\s+)?(.+?)(?:\s+from memory)?", q)
+        if forget_match:
+            target = forget_match.group(1).strip()
+            if target and target not in {"context", "conversation", "session"}:
+                res = system_actions.forget_fact(target)
+                if res.get("ok"):
+                    return BrainReply(text=f"Forgotten {', '.join(res['removed'])}, sir.", source="local")
+                return BrainReply(text=f"I didn't find anything saved under {target}, sir.", source="local")
+
+        if len(words) > 9:
             return None
 
         if (
@@ -292,21 +368,7 @@ class JarvisBrain:
                 system_actions.open_url(target)
                 return BrainReply(text=f"Opening {target}, sir.", source="local")
 
-        rem_match = re.fullmatch(r"remember(?: that)?\s+(.+?)\s+is\s+(.+)", q)
-        if rem_match:
-            key, val = rem_match.group(1).strip(), rem_match.group(2).strip()
-            if key and val:
-                system_actions.remember_fact(key, val)
-                return BrainReply(text=f"Noted, sir. I will remember {key} is {val}.", source="local")
-
-        if q in {"what do you remember", "recall facts", "show memory", "my facts"}:
-            res = system_actions.recall_facts()
-            facts = res.get("facts") or {}
-            if not facts:
-                return BrainReply(text="I have no saved facts yet, sir.", source="local")
-            summary = "; ".join(f"{k}: {v}" for k, v in list(facts.items())[:5])
-            return BrainReply(text=f"Here is what I remember: {summary}.", source="local")
-
+        # Remove old duplicate rem_match / recall block (now handled above)
         return None
 
     def ask(
@@ -343,10 +405,17 @@ class JarvisBrain:
         on_status: Optional[Callable[[str], None]],
         on_token: Optional[Callable[[str], None]],
     ) -> BrainReply:
+        # On the first turn of a new AI session, inject saved user memory so agy knows it immediately
+        effective_prompt = prompt
+        if not (use_session and self.conversation_id):
+            mem_ctx = system_actions.format_memory_context()
+            if mem_ctx:
+                effective_prompt = f"[Saved User Memory: {mem_ctx}]\n\n{prompt}"
+
         cmd = [
             config.AGY_BIN,
             "-p",
-            prompt,
+            effective_prompt,
             "--output-format",
             "stream-json",
             "--print-timeout",

@@ -127,6 +127,15 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {"query": {"type": "string", "default": ""}},
         },
     },
+    {
+        "name": "forget_fact",
+        "description": "Delete a saved fact by key (or '*' to clear all).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"key": {"type": "string"}},
+            "required": ["key"],
+        },
+    },
 ]
 
 DISPATCH: dict[str, Callable[..., dict[str, Any]]] = {
@@ -142,6 +151,7 @@ DISPATCH: dict[str, Callable[..., dict[str, Any]]] = {
     "power_control": system_actions.power_control,
     "remember_fact": system_actions.remember_fact,
     "recall_facts": system_actions.recall_facts,
+    "forget_fact": system_actions.forget_fact,
 }
 
 

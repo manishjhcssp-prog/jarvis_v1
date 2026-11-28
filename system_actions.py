@@ -279,19 +279,71 @@ def _load_memory() -> dict[str, str]:
         return {}
 
 
+def _save_memory(mem: dict[str, str]) -> None:
+    config.MEMORY_FILE.write_text(json.dumps(mem, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def _normalize_mem_key(key: str) -> str:
+    k = re.sub(r"\s+", " ", key.strip().lower()) if "re" in globals() else " ".join(key.strip().lower().split())
+    if k.startswith("my "):
+        k = k[3:].strip()
+    k = k.replace("favourite", "favorite")
+    return k
+
+
 def remember_fact(key: str, value: str) -> dict[str, Any]:
     """Persist a user preference or fact across sessions."""
     mem = _load_memory()
-    mem[key.strip()] = value.strip()
-    config.MEMORY_FILE.write_text(json.dumps(mem, indent=2), encoding="utf-8")
-    return {"ok": True, "saved": {key.strip(): value.strip()}}
+    norm_key = _normalize_mem_key(key)
+    val = value.strip()
+    if not norm_key or not val:
+        return {"ok": False, "error": "Both key and value are required."}
+    # Replace any existing key that normalizes to the same key
+    for existing in list(mem.keys()):
+        if _normalize_mem_key(existing) == norm_key and existing != norm_key:
+            del mem[existing]
+    mem[norm_key] = val
+    _save_memory(mem)
+    return {"ok": True, "saved": {norm_key: val}}
 
 
 def recall_facts(query: str = "") -> dict[str, Any]:
     """Retrieve saved facts/preferences, optionally filtered by keyword."""
     mem = _load_memory()
-    q = query.strip().lower()
+    q = _normalize_mem_key(query)
     if not q:
         return {"ok": True, "facts": mem}
-    filtered = {k: v for k, v in mem.items() if q in k.lower() or q in v.lower()}
+    tokens = [t for t in q.split() if t not in {"the", "a", "an", "is", "are"}]
+    filtered = {
+        k: v
+        for k, v in mem.items()
+        if q in _normalize_mem_key(k)
+        or q in v.lower()
+        or (tokens and all(t in _normalize_mem_key(k) or t in v.lower() for t in tokens))
+    }
     return {"ok": True, "facts": filtered}
+
+
+def forget_fact(key: str) -> dict[str, Any]:
+    """Delete a saved fact or clear all memory if key is '*'."""
+    mem = _load_memory()
+    k = _normalize_mem_key(key)
+    if k in {"*", "all", "everything"}:
+        _save_memory({})
+        return {"ok": True, "cleared": True}
+    removed = [existing for existing in list(mem.keys()) if _normalize_mem_key(existing) == k or k in _normalize_mem_key(existing)]
+    if not removed:
+        return {"ok": False, "error": f"No saved memory matching '{key}'."}
+    for existing in removed:
+        del mem[existing]
+    _save_memory(mem)
+    return {"ok": True, "removed": removed}
+
+
+def format_memory_context(max_items: int = 20) -> str:
+    """Return a compact one-line summary of saved user facts for new AI sessions."""
+    mem = _load_memory()
+    if not mem:
+        return ""
+    items = list(mem.items())[:max_items]
+    return "; ".join(f"{k}: {v}" for k, v in items)
