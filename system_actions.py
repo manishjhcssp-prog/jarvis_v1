@@ -1,0 +1,275 @@
+"""Windows desktop and system control helpers for J.A.R.V.I.S."""
+
+from __future__ import annotations
+
+import ctypes
+from datetime import datetime
+import json
+import os
+import shutil
+import subprocess
+import time
+from typing import Any, Optional
+import webbrowser
+
+import mss
+import mss.tools
+import psutil
+import pygetwindow as gw
+import pyperclip
+
+import config
+
+# Virtual-key codes for Windows media & volume keys
+VK_VOLUME_MUTE = 0xAD
+VK_VOLUME_DOWN = 0xAE
+VK_VOLUME_UP = 0xAF
+VK_MEDIA_NEXT_TRACK = 0xB0
+VK_MEDIA_PREV_TRACK = 0xB1
+VK_MEDIA_STOP = 0xB2
+VK_MEDIA_PLAY_PAUSE = 0xB3
+KEYEVENTF_KEYUP = 0x0002
+
+APP_ALIASES: dict[str, tuple[str, list[str]]] = {
+    "chrome": ("chrome.exe", []),
+    "google chrome": ("chrome.exe", []),
+    "edge": ("msedge.exe", []),
+    "notepad": ("notepad.exe", []),
+    "calculator": ("calc.exe", []),
+    "calc": ("calc.exe", []),
+    "explorer": ("explorer.exe", []),
+    "file explorer": ("explorer.exe", []),
+    "terminal": ("wt.exe", []),
+    "windows terminal": ("wt.exe", []),
+    "powershell": ("powershell.exe", []),
+    "cmd": ("cmd.exe", []),
+    "command prompt": ("cmd.exe", []),
+    "task manager": ("taskmgr.exe", []),
+    "taskmgr": ("taskmgr.exe", []),
+    "paint": ("mspaint.exe", []),
+    "settings": ("ms-settings:", []),
+    "vscode": ("code", []),
+    "vs code": ("code", []),
+    "code": ("code", []),
+    "spotify": ("spotify:", []),
+    "whatsapp": ("whatsapp:", []),
+    "antigravity": (os.path.expandvars(r"%LOCALAPPDATA%\Programs\antigravity\Antigravity.exe"), []),
+}
+
+
+def _tap_vk(vk_code: int, times: int = 1, delay: float = 0.015) -> None:
+    user32 = ctypes.windll.user32
+    for _ in range(times):
+        user32.keybd_event(vk_code, 0, 0, 0)
+        user32.keybd_event(vk_code, 0, KEYEVENTF_KEYUP, 0)
+        if delay > 0:
+            time.sleep(delay)
+
+
+def get_system_status() -> dict[str, Any]:
+    """Return live CPU, RAM, disk, battery, and active window details."""
+    cpu = round(psutil.cpu_percent(interval=0.2), 1)
+    mem = psutil.virtual_memory()
+    disk = psutil.disk_usage("C:\\")
+    battery = psutil.sensors_battery()
+    active_title = ""
+    try:
+        win = gw.getActiveWindow()
+        active_title = win.title if win else ""
+    except Exception:
+        active_title = ""
+
+    boot_ts = psutil.boot_time()
+    uptime_hours = round((time.time() - boot_ts) / 3600.0, 1)
+
+    return {
+        "cpu_percent": cpu,
+        "memory_percent": round(mem.percent, 1),
+        "memory_used_gb": round(mem.used / (1024**3), 2),
+        "memory_total_gb": round(mem.total / (1024**3), 2),
+        "disk_free_gb": round(disk.free / (1024**3), 1),
+        "disk_percent": round(disk.percent, 1),
+        "battery_percent": round(battery.percent) if battery else None,
+        "battery_plugged": bool(battery.power_plugged) if battery else None,
+        "uptime_hours": uptime_hours,
+        "active_window": active_title,
+        "local_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+
+
+def control_volume(action: str, level: Optional[int] = None, steps: int = 5) -> dict[str, Any]:
+    """Control Windows system volume via hardware media virtual keys."""
+    act = action.lower().strip()
+    if act == "up":
+        _tap_vk(VK_VOLUME_UP, times=max(1, min(25, steps)))
+        return {"ok": True, "action": "up", "steps": steps}
+    if act == "down":
+        _tap_vk(VK_VOLUME_DOWN, times=max(1, min(25, steps)))
+        return {"ok": True, "action": "down", "steps": steps}
+    if act == "mute":
+        _tap_vk(VK_VOLUME_MUTE, times=1)
+        return {"ok": True, "action": "mute_toggled"}
+    if act == "unmute":
+        # Sending UP then DOWN guarantees unmute without toggling mute ON accidentally
+        _tap_vk(VK_VOLUME_UP, times=1)
+        _tap_vk(VK_VOLUME_DOWN, times=1)
+        return {"ok": True, "action": "unmuted"}
+    if act == "set" and level is not None:
+        clamped = max(0, min(100, int(level)))
+        # Windows steps 2% per key event: reset to 0 then step up
+        _tap_vk(VK_VOLUME_DOWN, times=50, delay=0.002)
+        up_steps = round(clamped / 2)
+        if up_steps > 0:
+            _tap_vk(VK_VOLUME_UP, times=up_steps, delay=0.003)
+        return {"ok": True, "action": "set", "level": clamped}
+    return {"ok": False, "error": f"Unsupported volume action '{action}'"}
+
+
+def media_control(action: str) -> dict[str, Any]:
+    """Send global Windows media playback keys."""
+    mapping = {
+        "play_pause": VK_MEDIA_PLAY_PAUSE,
+        "play": VK_MEDIA_PLAY_PAUSE,
+        "pause": VK_MEDIA_PLAY_PAUSE,
+        "next": VK_MEDIA_NEXT_TRACK,
+        "previous": VK_MEDIA_PREV_TRACK,
+        "prev": VK_MEDIA_PREV_TRACK,
+        "stop": VK_MEDIA_STOP,
+    }
+    vk = mapping.get(action.lower().strip())
+    if vk is None:
+        return {"ok": False, "error": f"Unknown media action '{action}'"}
+    _tap_vk(vk, times=1)
+    return {"ok": True, "action": action}
+
+
+def open_application(name_or_path: str) -> dict[str, Any]:
+    """Launch a Windows application by friendly alias, executable name, URI, or path."""
+    raw = name_or_path.strip()
+    key = raw.lower()
+    target, args = APP_ALIASES.get(key, (raw, []))
+
+    try:
+        if target.endswith(":"):
+            os.startfile(target)  # type: ignore[attr-defined]
+            return {"ok": True, "launched": target}
+
+        resolved = target if os.path.exists(target) else shutil.which(target)
+        if resolved:
+            subprocess.Popen(
+                [resolved, *args],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
+            )
+            return {"ok": True, "launched": resolved}
+
+        # Fall back to shell startfile (handles App Paths like chrome.exe, msedge.exe)
+        os.startfile(target)  # type: ignore[attr-defined]
+        return {"ok": True, "launched": target}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def open_url(url: str) -> dict[str, Any]:
+    """Open an HTTP(S) URL in the default browser."""
+    target = url.strip()
+    if not target.startswith(("http://", "https://")):
+        target = "https://" + target
+    ok = webbrowser.open(target)
+    return {"ok": bool(ok), "url": target}
+
+
+def manage_window(action: str, title_query: str = "") -> dict[str, Any]:
+    """List, focus, minimize, maximize, or close desktop windows."""
+    act = action.lower().strip()
+    if act == "list":
+        titles = [w.title for w in gw.getAllWindows() if w.title and w.title.strip()]
+        return {"ok": True, "windows": titles[:25]}
+
+    if not title_query:
+        return {"ok": False, "error": "title_query is required for this action"}
+
+    q = title_query.lower()
+    matches = [w for w in gw.getAllWindows() if w.title and q in w.title.lower()]
+    if not matches:
+        return {"ok": False, "error": f"No window matching '{title_query}'"}
+
+    win = matches[0]
+    try:
+        if act == "focus":
+            if win.isMinimized:
+                win.restore()
+            win.activate()
+        elif act == "minimize":
+            win.minimize()
+        elif act == "maximize":
+            win.maximize()
+        elif act == "close":
+            win.close()
+        else:
+            return {"ok": False, "error": f"Unsupported window action '{action}'"}
+        return {"ok": True, "action": act, "window": win.title}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc), "window": win.title}
+
+
+def clipboard(action: str, text: str = "") -> dict[str, Any]:
+    """Read or write the Windows clipboard."""
+    act = action.lower().strip()
+    if act == "get":
+        return {"ok": True, "text": pyperclip.paste()}
+    if act == "set":
+        pyperclip.copy(text)
+        return {"ok": True, "length": len(text)}
+    return {"ok": False, "error": f"Unsupported clipboard action '{action}'"}
+
+
+def take_screenshot(filename: str = "") -> dict[str, Any]:
+    """Capture the primary monitor to a PNG inside captures/ and return its path."""
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    safe_name = os.path.basename(filename) if filename else f"screen_{stamp}.png"
+    if not safe_name.lower().endswith(".png"):
+        safe_name += ".png"
+    out_path = config.CAPTURES_DIR / safe_name
+
+    with mss.mss() as sct:
+        monitor = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
+        shot = sct.grab(monitor)
+        mss.tools.to_png(shot.rgb, shot.size, output=str(out_path))
+
+    return {"ok": True, "path": str(out_path), "width": shot.width, "height": shot.height}
+
+
+def lock_screen() -> dict[str, Any]:
+    """Lock the Windows workstation."""
+    ctypes.windll.user32.LockWorkStation()
+    return {"ok": True, "locked": True}
+
+
+def _load_memory() -> dict[str, str]:
+    if not config.MEMORY_FILE.exists():
+        return {}
+    try:
+        data = json.loads(config.MEMORY_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def remember_fact(key: str, value: str) -> dict[str, Any]:
+    """Persist a user preference or fact across sessions."""
+    mem = _load_memory()
+    mem[key.strip()] = value.strip()
+    config.MEMORY_FILE.write_text(json.dumps(mem, indent=2), encoding="utf-8")
+    return {"ok": True, "saved": {key.strip(): value.strip()}}
+
+
+def recall_facts(query: str = "") -> dict[str, Any]:
+    """Retrieve saved facts/preferences, optionally filtered by keyword."""
+    mem = _load_memory()
+    q = query.strip().lower()
+    if not q:
+        return {"ok": True, "facts": mem}
+    filtered = {k: v for k, v in mem.items() if q in k.lower() or q in v.lower()}
+    return {"ok": True, "facts": filtered}

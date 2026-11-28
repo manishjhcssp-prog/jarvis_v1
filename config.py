@@ -1,0 +1,56 @@
+"""Central configuration for the local J.A.R.V.I.S. assistant."""
+
+import os
+from pathlib import Path
+import shutil
+
+BASE_DIR = Path(__file__).resolve().parent
+DATA_DIR = BASE_DIR / "data"
+MODELS_DIR = BASE_DIR / "models"
+CAPTURES_DIR = BASE_DIR / "captures"
+STATIC_DIR = BASE_DIR / "static"
+
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+MODELS_DIR.mkdir(parents=True, exist_ok=True)
+CAPTURES_DIR.mkdir(parents=True, exist_ok=True)
+
+# Antigravity CLI brain
+_DEFAULT_AGY = Path.home() / "AppData" / "Local" / "agy" / "bin" / "agy.exe"
+AGY_BIN = os.environ.get("JARVIS_AGY_BIN") or shutil.which("agy") or str(_DEFAULT_AGY)
+DEFAULT_MODEL = os.environ.get("JARVIS_MODEL", "gemini-3.8-flash-low")
+DEFAULT_EFFORT = os.environ.get("JARVIS_EFFORT", "low")
+AGY_TIMEOUT_SECONDS = int(os.environ.get("JARVIS_AGY_TIMEOUT", "180"))
+
+AVAILABLE_MODELS = [
+    ("gemini-3.8-flash-low", "Gemini 3.8 Flash (Low · Fastest)"),
+    ("gemini-3.8-flash-medium", "Gemini 3.8 Flash (Medium)"),
+    ("gemini-3.8-flash-high", "Gemini 3.8 Flash (High)"),
+    ("gemini-4-hydrogen-low", "Gemini 4 Hydrogen (Low)"),
+    ("gemini-4-hydrogen-medium", "Gemini 4 Hydrogen (Medium)"),
+    ("gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)"),
+    ("gemini-4-hydrogen-xhigh", "Gemini 4 Hydrogen (XHigh)"),
+]
+
+# Speech-to-Text (faster-whisper)
+WHISPER_MODEL = os.environ.get("JARVIS_WHISPER_MODEL", "tiny")
+WHISPER_CACHE = Path.home() / ".cache" / "whisper"
+
+# Text-to-Speech (Piper offline British male neural voice)
+PIPER_VOICE_PATH = MODELS_DIR / "en_GB-alan-medium.onnx"
+TTS_LENGTH_SCALE = 0.94  # slightly brisker than 1.0 for crisp Jarvis cadence
+
+# Audio & Wake Word
+SAMPLE_RATE = 16000
+WAKE_CHUNK_SAMPLES = 1280  # 80 ms frames required by OpenWakeWord
+WAKEWORD_THRESHOLD = float(os.environ.get("JARVIS_WAKE_THRESHOLD", "0.45"))
+SILENCE_STOP_SECONDS = 1.05
+MAX_RECORD_SECONDS = 18.0
+MIN_SPEECH_RMS = 0.012
+
+# Web HUD Server
+HUD_HOST = "127.0.0.1"
+HUD_PORT = int(os.environ.get("JARVIS_HUD_PORT", "8766"))
+
+# Persistence
+MEMORY_FILE = DATA_DIR / "memory.json"
+SESSION_FILE = DATA_DIR / "session.json"

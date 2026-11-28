@@ -1,0 +1,20 @@
+# Python bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Runtime state, personal memory & desktop screenshots
+data/
+captures/
+.agents/mcp_config.json
+
+# Downloaded large binary voice models (auto-downloaded on first run)
+models/*.onnx
+models/*.onnx.json
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/

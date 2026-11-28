@@ -1,0 +1,175 @@
+"""FastAPI + WebSocket server for the J.A.R.V.I.S. sci-fi HUD."""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import asynccontextmanager
+import json
+import threading
+from typing import Any, Callable, Optional
+
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse
+import uvicorn
+
+import config
+import system_actions
+
+
+class HudBridge:
+    """Thread-safe state + event broadcaster shared between Jarvis loop and WebSocket HUD."""
+
+    def __init__(self) -> None:
+        self.state: str = "IDLE"
+        self.status_detail: str = "Wake word active — say 'Hey Jarvis'"
+        self.wake_enabled: bool = True
+        self.model: str = config.DEFAULT_MODEL
+        self.audio_level: float = 0.0
+        self.messages: list[dict[str, Any]] = []
+        self._clients: set[WebSocket] = set()
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+
+        # Callbacks wired by jarvis.py
+        self.on_text_command: Optional[Callable[[str], None]] = None
+        self.on_trigger_mic: Optional[Callable[[], None]] = None
+        self.on_stop_speaking: Optional[Callable[[], None]] = None
+        self.on_toggle_wake: Optional[Callable[[bool], None]] = None
+        self.on_change_model: Optional[Callable[[str], None]] = None
+        self.on_reset_session: Optional[Callable[[], None]] = None
+
+    def attach_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._loop = loop
+
+    def _emit(self, payload: dict[str, Any]) -> None:
+        if self._loop is None or not self._clients:
+            return
+        msg = json.dumps(payload)
+        asyncio.run_coroutine_threadsafe(self._broadcast(msg), self._loop)
+
+    async def _broadcast(self, text: str) -> None:
+        dead = []
+        for ws in list(self._clients):
+            try:
+                await ws.send_text(text)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self._clients.discard(ws)
+
+    def set_state(self, state: str, detail: str = "") -> None:
+        self.state = state
+        if detail:
+            self.status_detail = detail
+        self._emit({"type": "state", "state": self.state, "detail": self.status_detail})
+
+    def set_level(self, level: float) -> None:
+        self.audio_level = level
+        self._emit({"type": "level", "level": round(level, 3)})
+
+    def add_message(self, role: str, text: str, meta: str = "") -> None:
+        entry = {"role": role, "text": text, "meta": meta}
+        self.messages.append(entry)
+        if len(self.messages) > 60:
+            self.messages = self.messages[-60:]
+        self._emit({"type": "message", **entry})
+
+    def stream_token(self, delta: str) -> None:
+        self._emit({"type": "token", "delta": delta})
+
+    def set_model(self, model_id: str) -> None:
+        self.model = model_id
+        self._emit({"type": "config", "model": self.model, "wake_enabled": self.wake_enabled})
+
+    def snapshot(self) -> dict[str, Any]:
+        stats = {}
+        try:
+            stats = system_actions.get_system_status()
+        except Exception:
+            pass
+        return {
+            "type": "init",
+            "state": self.state,
+            "detail": self.status_detail,
+            "wake_enabled": self.wake_enabled,
+            "model": self.model,
+            "models": [{"id": m[0], "label": m[1]} for m in config.AVAILABLE_MODELS],
+            "messages": self.messages,
+            "stats": stats,
+        }
+
+
+def create_app(bridge: HudBridge) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        bridge.attach_loop(asyncio.get_running_loop())
+
+        async def telemetry_loop() -> None:
+            while True:
+                await asyncio.sleep(3.0)
+                if bridge._clients:
+                    try:
+                        stats = await asyncio.to_thread(system_actions.get_system_status)
+                        await bridge._broadcast(json.dumps({"type": "stats", "stats": stats}))
+                    except Exception:
+                        pass
+
+        task = asyncio.create_task(telemetry_loop())
+        try:
+            yield
+        finally:
+            task.cancel()
+
+    app = FastAPI(title="J.A.R.V.I.S. HUD", lifespan=lifespan)
+
+    @app.get("/")
+    async def index() -> FileResponse:
+        return FileResponse(config.STATIC_DIR / "index.html")
+
+    @app.websocket("/ws")
+    async def ws_endpoint(websocket: WebSocket) -> None:
+        await websocket.accept()
+        bridge._clients.add(websocket)
+        try:
+            await websocket.send_text(json.dumps(bridge.snapshot()))
+            while True:
+                raw = await websocket.receive_text()
+                data = json.loads(raw)
+                action = data.get("action")
+                if action == "command" and data.get("text") and bridge.on_text_command:
+                    threading.Thread(target=bridge.on_text_command, args=(data["text"],), daemon=True).start()
+                elif action == "mic" and bridge.on_trigger_mic:
+                    bridge.on_trigger_mic()
+                elif action == "stop_speaking" and bridge.on_stop_speaking:
+                    bridge.on_stop_speaking()
+                elif action == "toggle_wake" and bridge.on_toggle_wake:
+                    enabled = bool(data.get("enabled", True))
+                    bridge.wake_enabled = enabled
+                    bridge.on_toggle_wake(enabled)
+                    bridge._emit({"type": "config", "model": bridge.model, "wake_enabled": bridge.wake_enabled})
+                elif action == "set_model" and data.get("model") and bridge.on_change_model:
+                    bridge.on_change_model(str(data["model"]))
+                elif action == "reset" and bridge.on_reset_session:
+                    bridge.on_reset_session()
+        except WebSocketDisconnect:
+            pass
+        except Exception:
+            pass
+        finally:
+            bridge._clients.discard(websocket)
+
+    return app
+
+
+def start_hud_thread(bridge: HudBridge) -> threading.Thread:
+    app = create_app(bridge)
+    server_config = uvicorn.Config(
+        app,
+        host=config.HUD_HOST,
+        port=config.HUD_PORT,
+        log_level="warning",
+        access_log=False,
+    )
+    server = uvicorn.Server(server_config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    return thread

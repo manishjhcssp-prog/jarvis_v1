@@ -1,0 +1,14 @@
+faster-whisper>=1.1.0
+openwakeword>=0.6.0
+piper-tts>=1.2.0
+pyttsx3>=2.90
+sounddevice>=0.4.6
+numpy>=1.26.0
+fastapi>=0.115.0
+uvicorn>=0.30.0
+websockets>=13.0
+psutil>=6.0.0
+PyGetWindow>=0.0.9
+pyperclip>=1.9.0
+mss>=9.0.0
+rich>=13.7.0

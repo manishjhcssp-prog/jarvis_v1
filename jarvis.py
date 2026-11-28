@@ -1,0 +1,278 @@
+"""Main entrypoint and orchestrator for the local J.A.R.V.I.S. assistant."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import shutil
+import sys
+import threading
+import time
+import webbrowser
+
+from rich.console import Console
+from rich.panel import Panel
+
+import audio
+from brain import JarvisBrain
+import config
+from hud_server import HudBridge, start_hud_thread
+
+console = Console()
+
+
+class JarvisApp:
+    """Coordinates voice input, Antigravity brain, TTS output, terminal CLI, and Web HUD."""
+
+    def __init__(self, enable_voice: bool = True, enable_hud: bool = True) -> None:
+        self.enable_voice = enable_voice
+        self.enable_hud = enable_hud
+        self.stop_event = threading.Event()
+        self.trigger_mic_event = threading.Event()
+        self.pause_wake_event = threading.Event()
+        self._cmd_lock = threading.Lock()
+
+        self.brain = JarvisBrain()
+        self.voice_out = audio.VoiceOutput()
+        self.speech_in = audio.SpeechInput() if enable_voice else None
+        self.hud = HudBridge()
+        self.hud.model = self.brain.model
+        self.hud.wake_enabled = enable_voice
+
+        self._wire_hud()
+
+    def _wire_hud(self) -> None:
+        self.hud.on_text_command = lambda text: self.handle_command(text, speak_reply=True)
+        self.hud.on_trigger_mic = self._trigger_mic
+        self.hud.on_stop_speaking = self.voice_out.stop
+        self.hud.on_toggle_wake = self._set_wake_enabled
+        self.hud.on_change_model = self._set_model
+        self.hud.on_reset_session = self._reset_session
+
+    def _trigger_mic(self) -> None:
+        self.voice_out.stop()
+        self.trigger_mic_event.set()
+
+    def _set_wake_enabled(self, enabled: bool) -> None:
+        if enabled:
+            self.pause_wake_event.clear()
+            self.hud.set_state("IDLE", "Wake word active — say 'Hey Jarvis'")
+        else:
+            self.pause_wake_event.set()
+            self.hud.set_state("IDLE", "Wake word paused — click orb or type to command")
+
+    def _set_model(self, model_id: str) -> None:
+        self.brain.set_model(model_id)
+        self.hud.set_model(model_id)
+        self.hud.add_message("jarvis", f"Switched model to {model_id}, sir.", meta="config")
+
+    def _reset_session(self) -> None:
+        self.brain.reset_session()
+        self.hud.add_message("jarvis", "Started a fresh conversation session, sir.", meta="session")
+
+    def handle_command(self, text: str, speak_reply: bool = True) -> str:
+        clean = text.strip()
+        if not clean:
+            return ""
+
+        # Instant interrupt commands
+        if clean.lower().rstrip("!.?") in {"stop", "quiet", "shut up", "stop speaking", "silence"}:
+            self.voice_out.stop()
+            self.hud.set_state("IDLE", "Speech silenced")
+            return "Silenced."
+
+        with self._cmd_lock:
+            self.pause_wake_event.set()
+            try:
+                self.voice_out.stop()
+                self.hud.add_message("user", clean)
+                console.print(f"\n[bold cyan]You:[/bold cyan] {clean}")
+                self.hud.set_state("THINKING", "Processing via Antigravity CLI...")
+
+                def on_status(status_text: str) -> None:
+                    self.hud.set_state("THINKING", status_text)
+                    console.print(f"[dim]  · {status_text}[/dim]")
+
+                reply = self.brain.ask(
+                    clean,
+                    on_status=on_status,
+                    on_token=self.hud.stream_token,
+                )
+
+                meta_parts = [reply.source]
+                if reply.duration_seconds:
+                    meta_parts.append(f"{reply.duration_seconds:.1f}s")
+                if reply.tokens:
+                    meta_parts.append(f"{reply.tokens} tok")
+                meta = " · ".join(meta_parts)
+
+                self.hud.add_message("jarvis", reply.text, meta=meta)
+                console.print(f"[bold green]Jarvis:[/bold green] {reply.text} [dim]({meta})[/dim]")
+
+                if speak_reply and self.enable_voice:
+                    self.hud.set_state("SPEAKING", "Responding aloud...")
+                    self.voice_out.speak(reply.text, on_level=self.hud.set_level)
+
+                detail = (
+                    "Wake word active — say 'Hey Jarvis'"
+                    if self.hud.wake_enabled
+                    else "Wake word paused — click orb or type"
+                )
+                self.hud.set_state("IDLE", detail)
+                return reply.text
+            finally:
+                if self.hud.wake_enabled:
+                    self.pause_wake_event.clear()
+
+    def _voice_loop(self) -> None:
+        assert self.speech_in is not None
+        self.hud.set_state("THINKING", "Loading Whisper & Hey Jarvis wake-word...")
+        console.print("[yellow]Loading local Whisper STT and 'Hey Jarvis' wake-word...[/yellow]")
+        self.speech_in.ensure_loaded()
+        self.hud.set_state("IDLE", "Wake word active — say 'Hey Jarvis'")
+        console.print("[bold green]Voice pipeline ready.[/bold green] Say [bold cyan]'Hey Jarvis'[/bold cyan] or press [bold]Enter[/bold] to speak.")
+
+        if self.enable_voice:
+            self.voice_out.speak("Jarvis systems are online, sir.")
+
+        while not self.stop_event.is_set():
+            reason = self.speech_in.wait_for_wakeword(
+                stop_event=self.stop_event,
+                trigger_event=self.trigger_mic_event,
+                pause_event=self.pause_wake_event,
+                on_level=self.hud.set_level,
+            )
+            if reason == "stop" or self.stop_event.is_set():
+                break
+
+            self.voice_out.stop()
+            self.hud.set_state("LISTENING", "Listening for command...")
+            audio.play_chime("wake")
+
+            pcm = self.speech_in.record_utterance(
+                stop_event=self.stop_event,
+                on_level=self.hud.set_level,
+            )
+            if pcm is None:
+                self.hud.set_state("IDLE", "No speech detected — say 'Hey Jarvis'")
+                continue
+
+            self.hud.set_state("THINKING", "Transcribing speech...")
+            transcript = self.speech_in.transcribe(pcm)
+            if not transcript:
+                audio.play_chime("error")
+                self.hud.set_state("IDLE", "Could not catch that — say 'Hey Jarvis'")
+                continue
+
+            audio.play_chime("done")
+            self.handle_command(transcript, speak_reply=True)
+
+    def _console_loop(self) -> None:
+        console.print(
+            "[dim]Terminal commands: type any prompt, press [bold]Enter[/bold] for mic, "
+            "'reset' for new chat, 'stop' to silence, 'quit' to exit.[/dim]"
+        )
+        while not self.stop_event.is_set():
+            try:
+                line = input("\n> ").strip()
+            except (EOFError, KeyboardInterrupt):
+                self.stop_event.set()
+                break
+
+            low = line.lower()
+            if low in {"quit", "exit", "bye"}:
+                self.stop_event.set()
+                self.voice_out.stop()
+                break
+            if low == "":
+                if self.enable_voice:
+                    self._trigger_mic()
+                continue
+            if low == "reset":
+                self._reset_session()
+                console.print("[dim]Session reset.[/dim]")
+                continue
+            if low == "wake off":
+                self.hud.wake_enabled = False
+                self._set_wake_enabled(False)
+                continue
+            if low == "wake on":
+                self.hud.wake_enabled = True
+                self._set_wake_enabled(True)
+                continue
+
+            self.handle_command(line, speak_reply=self.enable_voice)
+
+    def run(self, open_hud: bool = False) -> None:
+        console.print(
+            Panel.fit(
+                f"[bold cyan]J.A.R.V.I.S.[/bold cyan] · Antigravity CLI Brain ([green]{self.brain.model}[/green])\n"
+                f"HUD: [underline]http://{config.HUD_HOST}:{config.HUD_PORT}[/underline]  |  "
+                f"MCP: [cyan]jarvis_pc[/cyan] + [cyan]browsentic[/cyan]",
+                border_style="cyan",
+            )
+        )
+
+        if self.enable_hud:
+            start_hud_thread(self.hud)
+            time.sleep(0.4)
+            if open_hud:
+                webbrowser.open(f"http://{config.HUD_HOST}:{config.HUD_PORT}")
+
+        if self.enable_voice:
+            vt = threading.Thread(target=self._voice_loop, daemon=True)
+            vt.start()
+
+        self._console_loop()
+        self.stop_event.set()
+        self.voice_out.stop()
+        console.print("[cyan]Jarvis offline.[/cyan]")
+
+
+def _ensure_mcp_config() -> None:
+    """Ensure local .agents/mcp_config.json points to this machine's Python & Browsentic."""
+    cfg_path = config.BASE_DIR / ".agents" / "mcp_config.json"
+    if cfg_path.exists():
+        return
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    node_bin = shutil.which("node") or "node"
+    browsentic_cli = Path.home() / ".browsentic" / "cli" / "dist" / "cli.js"
+    servers: dict[str, dict[str, object]] = {
+        "jarvis_pc": {
+            "command": sys.executable,
+            "args": [str(config.BASE_DIR / "jarvis_mcp.py")],
+        }
+    }
+    if browsentic_cli.exists():
+        servers["browsentic"] = {
+            "command": node_bin,
+            "args": [str(browsentic_cli), "mcp"],
+        }
+    cfg_path.write_text(json.dumps({"mcpServers": servers}, indent=2), encoding="utf-8")
+
+
+def main() -> None:
+    _ensure_mcp_config()
+    parser = argparse.ArgumentParser(description="Local J.A.R.V.I.S. powered by Antigravity CLI & Browsentic")
+    parser.add_argument("--no-voice", action="store_true", help="Disable microphone wake-word and TTS voice output")
+    parser.add_argument("--no-hud", action="store_true", help="Disable the local WebSocket HUD server")
+    parser.add_argument("--open-hud", action="store_true", help="Automatically open the HUD in Chrome on startup")
+    parser.add_argument("--model", default="", help="Override Antigravity model ID (e.g. gemini-3.8-flash-low)")
+    parser.add_argument("--once", default="", help="Run a single command non-interactively and exit")
+    args = parser.parse_args()
+
+    app = JarvisApp(enable_voice=not args.no_voice, enable_hud=not args.no_hud)
+    if args.model:
+        app.brain.set_model(args.model)
+        app.hud.set_model(args.model)
+
+    if args.once:
+        app.handle_command(args.once, speak_reply=not args.no_voice)
+        sys.exit(0)
+
+    app.run(open_hud=args.open_hud)
+
+
+if __name__ == "__main__":
+    main()

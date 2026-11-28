@@ -1,0 +1,237 @@
+"""Standalone stdio MCP server exposing Windows PC control tools to Antigravity CLI."""
+
+from __future__ import annotations
+
+import json
+import sys
+from typing import Any, Callable
+
+import system_actions
+
+TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "get_system_status",
+        "description": "Get live Windows PC metrics: CPU %, RAM usage, disk free space, battery level, uptime, active window title, and local time.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "control_volume",
+        "description": "Control Windows master audio volume.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["up", "down", "mute", "unmute", "set"]},
+                "level": {"type": "integer", "minimum": 0, "maximum": 100, "description": "Target volume percentage when action is 'set'."},
+                "steps": {"type": "integer", "minimum": 1, "maximum": 25, "default": 5},
+            },
+            "required": ["action"],
+        },
+    },
+    {
+        "name": "media_control",
+        "description": "Control active media playback (Spotify, YouTube, browser audio).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["play_pause", "next", "previous", "stop"]},
+            },
+            "required": ["action"],
+        },
+    },
+    {
+        "name": "open_application",
+        "description": "Launch a Windows desktop app by name or path (e.g. chrome, vscode, spotify, notepad, calc, explorer, terminal, whatsapp, settings).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name_or_path": {"type": "string"},
+            },
+            "required": ["name_or_path"],
+        },
+    },
+    {
+        "name": "open_url",
+        "description": "Open a URL in the default web browser.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"url": {"type": "string"}},
+            "required": ["url"],
+        },
+    },
+    {
+        "name": "manage_window",
+        "description": "List open desktop windows or focus/minimize/maximize/close a window matching title_query.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "focus", "minimize", "maximize", "close"]},
+                "title_query": {"type": "string", "default": ""},
+            },
+            "required": ["action"],
+        },
+    },
+    {
+        "name": "clipboard",
+        "description": "Read or set the Windows clipboard text.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["get", "set"]},
+                "text": {"type": "string", "default": ""},
+            },
+            "required": ["action"],
+        },
+    },
+    {
+        "name": "take_screenshot",
+        "description": "Capture the current Windows desktop screen to a PNG file and return its path.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"filename": {"type": "string", "default": ""}},
+        },
+    },
+    {
+        "name": "lock_screen",
+        "description": "Lock the Windows workstation immediately.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "remember_fact",
+        "description": "Save a persistent preference, note, or personal fact for Jarvis to recall later.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "key": {"type": "string"},
+                "value": {"type": "string"},
+            },
+            "required": ["key", "value"],
+        },
+    },
+    {
+        "name": "recall_facts",
+        "description": "Retrieve saved persistent facts or preferences.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"query": {"type": "string", "default": ""}},
+        },
+    },
+]
+
+DISPATCH: dict[str, Callable[..., dict[str, Any]]] = {
+    "get_system_status": lambda **kw: system_actions.get_system_status(),
+    "control_volume": system_actions.control_volume,
+    "media_control": system_actions.media_control,
+    "open_application": system_actions.open_application,
+    "open_url": system_actions.open_url,
+    "manage_window": system_actions.manage_window,
+    "clipboard": system_actions.clipboard,
+    "take_screenshot": system_actions.take_screenshot,
+    "lock_screen": lambda **kw: system_actions.lock_screen(),
+    "remember_fact": system_actions.remember_fact,
+    "recall_facts": system_actions.recall_facts,
+}
+
+
+def _send(payload: dict[str, Any]) -> None:
+    sys.stdout.write(json.dumps(payload) + "\n")
+    sys.stdout.flush()
+
+
+def _handle_request(req: dict[str, Any]) -> None:
+    req_id = req.get("id")
+    method = req.get("method", "")
+    params = req.get("params") or {}
+
+    if method == "initialize":
+        _send(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "jarvis_pc", "version": "1.0.0"},
+                },
+            }
+        )
+        return
+
+    if method in ("notifications/initialized", "notifications/cancelled"):
+        return
+
+    if method == "ping":
+        if req_id is not None:
+            _send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+        return
+
+    if method == "tools/list":
+        _send({"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}})
+        return
+
+    if method == "tools/call":
+        name = params.get("name", "")
+        args = params.get("arguments") or {}
+        fn = DISPATCH.get(name)
+        if fn is None:
+            _send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "isError": True,
+                        "content": [{"type": "text", "text": json.dumps({"error": f"Unknown tool: {name}"})}],
+                    },
+                }
+            )
+            return
+
+        try:
+            result = fn(**args)
+            _send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "isError": False,
+                        "content": [{"type": "text", "text": json.dumps(result)}],
+                    },
+                }
+            )
+        except Exception as exc:
+            _send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "isError": True,
+                        "content": [{"type": "text", "text": json.dumps({"error": str(exc)})}],
+                    },
+                }
+            )
+        return
+
+    if req_id is not None:
+        _send(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32601, "message": f"Method not found: {method}"},
+            }
+        )
+
+
+def main() -> None:
+    for line in sys.stdin:
+        raw = line.strip()
+        if not raw:
+            continue
+        try:
+            req = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            sys.stderr.write(f"Invalid JSON: {exc}\n")
+            continue
+        _handle_request(req)
+
+
+if __name__ == "__main__":
+    main()
