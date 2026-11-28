@@ -107,11 +107,41 @@ class JarvisApp:
                     self.hud.set_state("THINKING", status_text)
                     console.print(f"[dim]  · {status_text}[/dim]")
 
-                reply = self.brain.ask(
-                    clean,
-                    on_status=on_status,
-                    on_token=self.hud.stream_token,
-                )
+                t_ask = time.perf_counter()
+                first_token_s: Optional[float] = None
+                first_audio_s: Optional[float] = None
+                speech_stream = None
+
+                if speak_reply and self.enable_voice:
+                    def on_audio_start() -> None:
+                        nonlocal first_audio_s
+                        first_audio_s = time.perf_counter() - t_ask
+                        self.hud.set_state("SPEAKING", "Responding aloud...")
+
+                    speech_stream = self.voice_out.start_stream(
+                        on_level=self.hud.set_level,
+                        on_start=on_audio_start,
+                    )
+
+                def on_token(delta: str) -> None:
+                    nonlocal first_token_s
+                    if first_token_s is None:
+                        first_token_s = time.perf_counter() - t_ask
+                    self.hud.stream_token(delta)
+                    if speech_stream is not None:
+                        speech_stream.feed(delta)
+
+                try:
+                    reply = self.brain.ask(
+                        clean,
+                        on_status=on_status,
+                        on_token=on_token,
+                    )
+                except Exception:
+                    if speech_stream is not None:
+                        self.voice_out.stop()
+                        speech_stream.finish()
+                    raise
 
                 meta_parts = [reply.source]
                 if reply.duration_seconds:
@@ -123,9 +153,11 @@ class JarvisApp:
                 self.hud.add_message("jarvis", reply.text, meta=meta)
                 console.print(f"[bold green]Jarvis:[/bold green] {reply.text} [dim]({meta})[/dim]")
 
-                if speak_reply and self.enable_voice:
-                    self.hud.set_state("SPEAKING", "Responding aloud...")
-                    self.voice_out.speak(reply.text, on_level=self.hud.set_level)
+                if speech_stream is not None:
+                    speech_stream.finish(fallback_text=reply.text)
+                    if first_audio_s is not None:
+                        ttft = f"first-token={first_token_s:.2f}s, " if first_token_s is not None else ""
+                        console.print(f"[dim]  · Audio latency: {ttft}first-audio={first_audio_s:.2f}s[/dim]")
 
                 detail = (
                     "Wake word active — say 'Hey Jarvis'"

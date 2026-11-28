@@ -33,6 +33,7 @@ AVAILABLE_MODELS = [
 
 # Speech-to-Text (faster-whisper)
 WHISPER_MODEL = os.environ.get("JARVIS_WHISPER_MODEL", "small.en")
+WHISPER_BEAM_SIZE = int(os.environ.get("JARVIS_WHISPER_BEAM", "2"))
 WHISPER_CACHE = Path.home() / ".cache" / "whisper"
 
 # Text-to-Speech (Kokoro-82M natural neural voices + Piper ultra-fast fallback)
@@ -54,7 +55,7 @@ SAMPLE_RATE = 16000
 WAKE_CHUNK_SAMPLES = 1280  # 80 ms frames required by OpenWakeWord (2 * 640 for Silero VAD)
 WAKEWORD_THRESHOLD = float(os.environ.get("JARVIS_WAKE_THRESHOLD", "0.22"))
 VAD_SPEECH_THRESHOLD = float(os.environ.get("JARVIS_VAD_THRESHOLD", "0.42"))
-SILENCE_STOP_SECONDS = 1.1
+SILENCE_STOP_SECONDS = float(os.environ.get("JARVIS_SILENCE_STOP", "0.85"))
 MAX_RECORD_SECONDS = 20.0
 MIN_SPEECH_RMS = 0.0025
 

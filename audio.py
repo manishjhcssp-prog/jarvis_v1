@@ -250,6 +250,14 @@ class VoiceOutput:
                 if on_level:
                     on_level(0.0)
 
+    def start_stream(
+        self,
+        on_level: Optional[Callable[[float], None]] = None,
+        on_start: Optional[Callable[[], None]] = None,
+    ) -> "SpeechStream":
+        """Start a streaming TTS session that speaks sentences as LLM tokens arrive."""
+        return SpeechStream(self, on_level=on_level, on_start=on_start)
+
     def _play_float_audio(
         self,
         stream: sd.OutputStream,
@@ -317,21 +325,25 @@ class VoiceOutput:
                 self._play_float_audio(stream, arr, sample_rate, on_level)
 
     def _speak_piper(self, text: str, on_level: Optional[Callable[[float], None]] = None) -> None:
-        sample_rate = None
-        arrays = []
-        for chunk in self._piper.synthesize(text, syn_config=self._syn_config):
-            if self._stop_event.is_set():
-                return
-            sample_rate = chunk.sample_rate
-            pcm = chunk.audio_int16_array.astype(np.float32) / 32768.0
-            arrays.append(pcm)
-
-        if not arrays or sample_rate is None:
-            return
-
-        audio = np.concatenate(arrays)
-        with sd.OutputStream(samplerate=sample_rate, channels=1, dtype="float32") as stream:
-            self._play_float_audio(stream, audio, sample_rate, on_level)
+        stream: Optional[sd.OutputStream] = None
+        try:
+            for chunk in self._piper.synthesize(text, syn_config=self._syn_config):
+                if self._stop_event.is_set():
+                    break
+                pcm = chunk.audio_int16_array.astype(np.float32) / 32768.0
+                if len(pcm) == 0:
+                    continue
+                if stream is None:
+                    stream = sd.OutputStream(samplerate=chunk.sample_rate, channels=1, dtype="float32")
+                    stream.start()
+                self._play_float_audio(stream, pcm, chunk.sample_rate, on_level)
+        finally:
+            if stream is not None:
+                try:
+                    stream.stop()
+                    stream.close()
+                except Exception:
+                    pass
 
     def _speak_pyttsx3(self, text: str) -> None:
         try:
@@ -343,6 +355,219 @@ class VoiceOutput:
             engine.runAndWait()
         except Exception:
             pass
+
+
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
+
+
+class SpeechStream:
+    """Streams LLM text deltas directly into sentence-level TTS synthesis & audio playback."""
+
+    def __init__(
+        self,
+        voice_out: VoiceOutput,
+        on_level: Optional[Callable[[float], None]] = None,
+        on_start: Optional[Callable[[], None]] = None,
+    ) -> None:
+        self._vo = voice_out
+        self._on_level = on_level
+        self._on_start = on_start
+        self._buf = ""
+        self._in_code_block = False
+        self._fed_any = False
+        self._started_audio = False
+        self._finished = False
+
+        self._sentence_q: queue.Queue[Optional[str]] = queue.Queue()
+        self._audio_q: queue.Queue[Optional[tuple[int, np.ndarray]]] = queue.Queue(maxsize=6)
+
+        self._vo._speaking_lock.acquire()
+        self._vo._stop_event.clear()
+        self._vo._is_speaking = True
+
+        self._synth_thread = threading.Thread(target=self._synth_worker, daemon=True)
+        self._play_thread = threading.Thread(target=self._play_worker, daemon=True)
+        self._synth_thread.start()
+        self._play_thread.start()
+
+    def _put_audio(self, item: Optional[tuple[int, np.ndarray]]) -> None:
+        while not self._vo._stop_event.is_set():
+            try:
+                self._audio_q.put(item, timeout=0.1)
+                return
+            except queue.Full:
+                continue
+
+    def feed(self, delta: str) -> None:
+        """Feed a streaming text delta (non-blocking)."""
+        if not delta or self._finished or self._vo._stop_event.is_set():
+            return
+        self._fed_any = True
+        self._buf += delta
+        self._drain_complete_sentences(flush_all=False)
+
+    def _emit_sentence(self, raw_text: str) -> None:
+        cleaned = clean_text_for_speech(raw_text)
+        if cleaned:
+            self._sentence_q.put(cleaned)
+
+    def _drain_complete_sentences(self, flush_all: bool) -> None:
+        while self._buf:
+            # Handle fenced code blocks incrementally so code isn't read aloud
+            fence_idx = self._buf.find("```")
+            if fence_idx != -1:
+                before = self._buf[:fence_idx]
+                self._buf = self._buf[fence_idx + 3 :]
+                if not self._in_code_block:
+                    if before.strip():
+                        self._emit_sentence(before)
+                    self._emit_sentence("I have placed the code output on your screen.")
+                    self._in_code_block = True
+                else:
+                    self._in_code_block = False
+                continue
+
+            if self._in_code_block:
+                # Keep at most 2 trailing chars in case a closing ``` spans chunks
+                if len(self._buf) > 2:
+                    self._buf = self._buf[-2:]
+                break
+
+            # Look for sentence boundary (.!? followed by whitespace, or newline)
+            m = _SENTENCE_SPLIT_RE.search(self._buf)
+            if m:
+                candidate = self._buf[: m.start()].strip()
+                if len(candidate) >= 10 or "\n" in self._buf[m.start() : m.end()]:
+                    self._buf = self._buf[m.end() :]
+                    if candidate:
+                        self._emit_sentence(candidate)
+                    continue
+
+            # If a single sentence grows very long without punctuation, break at a clause
+            if len(self._buf) >= 140:
+                clause = re.search(r"[,;:]\s+", self._buf[70:])
+                if clause:
+                    cut = 70 + clause.end()
+                    part = self._buf[:cut].strip()
+                    self._buf = self._buf[cut:]
+                    if part:
+                        self._emit_sentence(part)
+                    continue
+
+            break
+
+        if flush_all and not self._in_code_block and self._buf.strip():
+            self._emit_sentence(self._buf.strip())
+            self._buf = ""
+
+    def _synth_worker(self) -> None:
+        try:
+            if self._vo.voice != "piper":
+                self._vo.ensure_loaded()
+            use_kokoro = self._vo.voice != "piper" and self._vo._kokoro is not None
+            voice_name = self._vo.voice if self._vo.voice.startswith("b") else "bm_george"
+
+            while not self._vo._stop_event.is_set():
+                try:
+                    sentence = self._sentence_q.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+                if sentence is None:
+                    break
+
+                if use_kokoro and self._vo._kokoro is not None:
+                    try:
+                        gen = self._vo._kokoro(
+                            sentence,
+                            voice=voice_name,
+                            speed=config.KOKORO_SPEED,
+                            split_pattern=r"(?<=[.!?])\s+|\n+",
+                        )
+                        for res in gen:
+                            if self._vo._stop_event.is_set():
+                                break
+                            raw_audio = res.audio
+                            if raw_audio is None:
+                                continue
+                            arr = (
+                                raw_audio.detach().cpu().numpy().astype(np.float32)
+                                if hasattr(raw_audio, "detach")
+                                else np.asarray(raw_audio, dtype=np.float32)
+                            )
+                            if len(arr) > 0:
+                                pause = np.zeros(int(24000 * 0.06), dtype=np.float32)
+                                self._put_audio((24000, np.concatenate([arr, pause])))
+                    except Exception:
+                        pass
+                elif self._vo._piper is not None:
+                    try:
+                        for chunk in self._vo._piper.synthesize(sentence, syn_config=self._vo._syn_config):
+                            if self._vo._stop_event.is_set():
+                                break
+                            pcm = chunk.audio_int16_array.astype(np.float32) / 32768.0
+                            if len(pcm) > 0:
+                                self._put_audio((chunk.sample_rate, pcm))
+                    except Exception:
+                        pass
+                else:
+                    self._vo._speak_pyttsx3(sentence)
+        finally:
+            try:
+                self._audio_q.put_nowait(None)
+            except queue.Full:
+                pass
+
+    def _play_worker(self) -> None:
+        stream: Optional[sd.OutputStream] = None
+        current_sr: Optional[int] = None
+        try:
+            while not self._vo._stop_event.is_set():
+                try:
+                    item = self._audio_q.get(timeout=0.1)
+                except queue.Empty:
+                    if not self._synth_thread.is_alive():
+                        break
+                    continue
+                if item is None:
+                    break
+                sr, arr = item
+                if stream is None or current_sr != sr:
+                    if stream is not None:
+                        stream.stop()
+                        stream.close()
+                    stream = sd.OutputStream(samplerate=sr, channels=1, dtype="float32")
+                    stream.start()
+                    current_sr = sr
+                if not self._started_audio:
+                    self._started_audio = True
+                    if self._on_start:
+                        self._on_start()
+                self._vo._play_float_audio(stream, arr, sr, self._on_level)
+        finally:
+            if stream is not None:
+                try:
+                    stream.stop()
+                    stream.close()
+                except Exception:
+                    pass
+
+    def finish(self, fallback_text: Optional[str] = None) -> None:
+        """Flush remaining text, optionally speak fallback_text if nothing was streamed, and wait."""
+        if self._finished:
+            return
+        self._finished = True
+        try:
+            if not self._fed_any and fallback_text:
+                self._buf = fallback_text
+            self._drain_complete_sentences(flush_all=True)
+            self._sentence_q.put(None)
+            self._synth_thread.join()
+            self._play_thread.join()
+        finally:
+            self._vo._is_speaking = False
+            if self._on_level:
+                self._on_level(0.0)
+            self._vo._speaking_lock.release()
 
 
 class SpeechInput:
@@ -598,8 +823,8 @@ class SpeechInput:
         segments, _ = self._whisper.transcribe(
             norm,
             language="en",
-            beam_size=5,
-            best_of=5,
+            beam_size=config.WHISPER_BEAM_SIZE,
+            best_of=config.WHISPER_BEAM_SIZE,
             vad_filter=False,
             condition_on_previous_text=False,
             initial_prompt="Hey Jarvis. Open Chrome, YouTube, VS Code, Browsentic, system status, volume.",
