@@ -6,10 +6,14 @@ import ctypes
 from datetime import datetime
 import json
 import os
+import re
 import shutil
 import subprocess
+import threading
 import time
-from typing import Any, Optional
+from typing import Any, Callable, Optional
+import urllib.parse
+import urllib.request
 import webbrowser
 
 import mss
@@ -180,6 +184,32 @@ def open_url(url: str) -> dict[str, Any]:
     return {"ok": bool(ok), "url": target}
 
 
+def play_youtube(query: str) -> dict[str, Any]:
+    """Search YouTube for query and immediately open the top video so it auto-plays."""
+    q = query.strip()
+    if not q:
+        return {"ok": False, "error": "Query is required"}
+    search_url = "https://www.youtube.com/results?search_query=" + urllib.parse.quote_plus(q)
+    video_id: Optional[str] = None
+    try:
+        req = urllib.request.Request(
+            search_url,
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+        )
+        html = urllib.request.urlopen(req, timeout=6).read().decode("utf-8", errors="ignore")
+        m = re.search(r'"videoRenderer":\{"videoId":"([A-Za-z0-9_-]{11})"', html) or re.search(
+            r'"videoId":"([A-Za-z0-9_-]{11})"', html
+        )
+        if m:
+            video_id = m.group(1)
+    except Exception:
+        video_id = None
+
+    target_url = f"https://www.youtube.com/watch?v={video_id}&autoplay=1" if video_id else search_url
+    ok = webbrowser.open(target_url)
+    return {"ok": bool(ok), "query": q, "video_id": video_id, "url": target_url}
+
+
 def manage_window(action: str, title_query: str = "") -> dict[str, Any]:
     """List, focus, minimize, maximize, or close desktop windows."""
     act = action.lower().strip()
@@ -347,3 +377,98 @@ def format_memory_context(max_items: int = 20) -> str:
         return ""
     items = list(mem.items())[:max_items]
     return "; ".join(f"{k}: {v}" for k, v in items)
+
+
+# ---------------------------------------------------------------------------
+# Local Timers & Reminders
+# ---------------------------------------------------------------------------
+_TIMER_LOCK = threading.Lock()
+_ACTIVE_TIMERS: dict[int, dict[str, Any]] = {}
+_NEXT_TIMER_ID = 1
+_TIMER_CALLBACK: Optional[Callable[[str, int], None]] = None
+
+
+def register_timer_callback(cb: Optional[Callable[[str, int], None]]) -> None:
+    """Register callback(label, duration_seconds) invoked when a timer fires."""
+    global _TIMER_CALLBACK
+    _TIMER_CALLBACK = cb
+
+
+def format_duration(seconds: int) -> str:
+    """Format seconds into a human-friendly spoken string."""
+    s = max(0, int(seconds))
+    h, rem = divmod(s, 3600)
+    m, sec = divmod(rem, 60)
+    parts = []
+    if h:
+        parts.append(f"{h} hour" + ("s" if h != 1 else ""))
+    if m:
+        parts.append(f"{m} minute" + ("s" if m != 1 else ""))
+    if sec or not parts:
+        parts.append(f"{sec} second" + ("s" if sec != 1 else ""))
+    return " and ".join(parts)
+
+
+def set_timer(seconds: int, label: str = "") -> dict[str, Any]:
+    """Schedule a local background timer/reminder."""
+    global _NEXT_TIMER_ID
+    dur = max(1, min(86400, int(seconds)))
+    clean_label = label.strip()
+
+    with _TIMER_LOCK:
+        tid = _NEXT_TIMER_ID
+        _NEXT_TIMER_ID += 1
+        fires_at = time.time() + dur
+
+        def _fire() -> None:
+            with _TIMER_LOCK:
+                _ACTIVE_TIMERS.pop(tid, None)
+            if _TIMER_CALLBACK is not None:
+                try:
+                    _TIMER_CALLBACK(clean_label, dur)
+                except Exception:
+                    pass
+
+        t = threading.Timer(dur, _fire)
+        t.daemon = True
+        _ACTIVE_TIMERS[tid] = {
+            "id": tid,
+            "label": clean_label,
+            "duration_seconds": dur,
+            "fires_at": fires_at,
+            "timer": t,
+        }
+        t.start()
+
+    return {"ok": True, "id": tid, "seconds": dur, "label": clean_label}
+
+
+def list_timers() -> dict[str, Any]:
+    """Return all currently active timers with remaining seconds."""
+    now = time.time()
+    with _TIMER_LOCK:
+        items = [
+            {
+                "id": entry["id"],
+                "label": entry["label"],
+                "remaining_seconds": max(0, int(round(entry["fires_at"] - now))),
+            }
+            for entry in _ACTIVE_TIMERS.values()
+        ]
+    return {"ok": True, "timers": items}
+
+
+def cancel_timer(query: str = "") -> dict[str, Any]:
+    """Cancel active timers matching label, or all timers if query is empty/'all'."""
+    q = query.strip().lower()
+    cancelled = []
+    with _TIMER_LOCK:
+        for tid in list(_ACTIVE_TIMERS.keys()):
+            entry = _ACTIVE_TIMERS[tid]
+            if not q or q in {"all", "timers", "timer"} or q in entry["label"].lower():
+                entry["timer"].cancel()
+                _ACTIVE_TIMERS.pop(tid, None)
+                cancelled.append(entry["label"] or f"timer #{tid}")
+    if not cancelled:
+        return {"ok": False, "error": "No matching active timers found."}
+    return {"ok": True, "cancelled": cancelled}

@@ -59,6 +59,15 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "play_youtube",
+        "description": "Search YouTube and immediately open & auto-play the top matching video/song.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"query": {"type": "string"}},
+            "required": ["query"],
+        },
+    },
+    {
         "name": "manage_window",
         "description": "List, focus, minimize, maximize, or close windows.",
         "inputSchema": {
@@ -136,6 +145,31 @@ TOOLS: list[dict[str, Any]] = [
             "required": ["key"],
         },
     },
+    {
+        "name": "set_timer",
+        "description": "Set a local timer or reminder in seconds.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "seconds": {"type": "integer", "minimum": 1, "maximum": 86400},
+                "label": {"type": "string", "default": ""},
+            },
+            "required": ["seconds"],
+        },
+    },
+    {
+        "name": "list_timers",
+        "description": "List active timers and remaining seconds.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "cancel_timer",
+        "description": "Cancel matching or all active timers.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"query": {"type": "string", "default": ""}},
+        },
+    },
 ]
 
 DISPATCH: dict[str, Callable[..., dict[str, Any]]] = {
@@ -144,6 +178,7 @@ DISPATCH: dict[str, Callable[..., dict[str, Any]]] = {
     "media_control": system_actions.media_control,
     "open_application": system_actions.open_application,
     "open_url": system_actions.open_url,
+    "play_youtube": system_actions.play_youtube,
     "manage_window": system_actions.manage_window,
     "clipboard": system_actions.clipboard,
     "take_screenshot": system_actions.take_screenshot,
@@ -152,6 +187,9 @@ DISPATCH: dict[str, Callable[..., dict[str, Any]]] = {
     "remember_fact": system_actions.remember_fact,
     "recall_facts": system_actions.recall_facts,
     "forget_fact": system_actions.forget_fact,
+    "set_timer": system_actions.set_timer,
+    "list_timers": lambda **kw: system_actions.list_timers(),
+    "cancel_timer": system_actions.cancel_timer,
 }
 
 

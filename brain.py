@@ -14,6 +14,25 @@ import config
 import system_actions
 
 
+def _parse_duration_seconds(expr: str) -> int:
+    """Parse natural duration expressions like '1 hour 30 minutes' or '45 seconds'."""
+    total = 0
+    for num_str, unit in re.findall(
+        r"(\d+)\s*(hours?|hrs?|hr|minutes?|mins?|min|seconds?|secs?|sec)\b",
+        expr,
+        flags=re.IGNORECASE,
+    ):
+        n = int(num_str)
+        u = unit.lower()
+        if u.startswith(("h",)):
+            total += n * 3600
+        elif u.startswith(("m",)):
+            total += n * 60
+        else:
+            total += n
+    return total
+
+
 @dataclass
 class BrainReply:
     text: str
@@ -246,9 +265,31 @@ class JarvisBrain:
             system_actions.control_volume("set", level=lvl)
             return BrainReply(text=f"Volume set to {lvl} percent, sir.", source="local")
 
-        if q in {"pause", "pause music", "play music", "play pause", "resume music"}:
+        if q in {"pause", "pause music", "play music", "play pause", "resume music", "play"}:
             system_actions.media_control("play_pause")
             return BrainReply(text="Toggled media playback, sir.", source="local")
+
+        if q in {"play my favorite song", "play my favourite song", "play favorite song", "play favourite song"}:
+            facts = system_actions.recall_facts("favorite song").get("facts") or {}
+            song = next(iter(facts.values()), "") if facts else ""
+            if not song:
+                return BrainReply(
+                    text="You haven't saved a favorite song yet, sir. Say 'my favorite song is ...' to save it.",
+                    source="local",
+                )
+            res = system_actions.play_youtube(song)
+            if res.get("video_id"):
+                return BrainReply(text=f"Playing {song} on YouTube now, sir.", source="local")
+            return BrainReply(text=f"Opened YouTube search for {song}, sir.", source="local")
+
+        yt_match = re.fullmatch(r"play\s+(.+?)(?:\s+on\s+youtube)?", raw_clean, re.IGNORECASE)
+        if yt_match:
+            song_query = yt_match.group(1).strip()
+            if song_query and song_query.lower() not in {"music", "pause", "the music", "audio"}:
+                res = system_actions.play_youtube(song_query)
+                if res.get("video_id"):
+                    return BrainReply(text=f"Playing {song_query} on YouTube now, sir.", source="local")
+                return BrainReply(text=f"Opened YouTube search for {song_query}, sir.", source="local")
 
         if q in {"next track", "next song", "skip song", "skip track"}:
             system_actions.media_control("next")
@@ -274,6 +315,62 @@ class JarvisBrain:
         if q in {"new conversation", "reset conversation", "clear context", "forget context", "reset memory"}:
             self.reset_session()
             return BrainReply(text="Fresh conversation initialized, sir.", source="local")
+
+        # Local 0-token timers & reminders
+        if q in {"list timers", "active timers", "show timers", "check timer", "check timers", "how much time left", "how much time is left"} or re.fullmatch(
+            r"(?:how much )?time(?: is)? left on (?:my |the )?timer", q
+        ):
+            timers = system_actions.list_timers().get("timers") or []
+            if not timers:
+                return BrainReply(text="You have no active timers, sir.", source="local")
+            parts = [
+                f"{t['label'] or 'timer'}: {system_actions.format_duration(t['remaining_seconds'])} left"
+                for t in timers[:5]
+            ]
+            return BrainReply(text="Active timers — " + "; ".join(parts) + ".", source="local")
+
+        cancel_timer_m = re.fullmatch(r"(?:cancel|stop|delete|clear)\s+(?:all\s+|my\s+|the\s+)?timers?(?:\s+(.+))?", q)
+        if cancel_timer_m:
+            res = system_actions.cancel_timer(cancel_timer_m.group(1) or "")
+            if res.get("ok"):
+                return BrainReply(text="Timer cancelled, sir.", source="local")
+            return BrainReply(text="No active timer matched, sir.", source="local")
+
+        rem_timer_a = re.fullmatch(
+            r"(?:please\s+)?remind\s+me\s+in\s+(.+?)\s+to\s+(.+)",
+            raw_clean,
+            re.IGNORECASE,
+        )
+        rem_timer_b = re.fullmatch(
+            r"(?:please\s+)?remind\s+me\s+to\s+(.+?)\s+in\s+(.+)",
+            raw_clean,
+            re.IGNORECASE,
+        )
+        if rem_timer_a or rem_timer_b:
+            dur_str = rem_timer_a.group(1) if rem_timer_a else rem_timer_b.group(2)
+            label = (rem_timer_a.group(2) if rem_timer_a else rem_timer_b.group(1)).strip()
+            secs = _parse_duration_seconds(dur_str)
+            if secs > 0 and label:
+                system_actions.set_timer(secs, label=label)
+                return BrainReply(
+                    text=f"Reminder set for {system_actions.format_duration(secs)}, sir: {label}.",
+                    source="local",
+                )
+
+        timer_m = re.fullmatch(
+            r"(?:(?:set|start)\s+(?:a\s+)?)?timer(?:\s+for)?\s+(.+?)(?:\s+(?:called|labeled|for)\s+(.+))?",
+            raw_clean,
+            re.IGNORECASE,
+        ) or re.fullmatch(r"(?:set\s+(?:a\s+)?)?(\d+\s*(?:hours?|hrs?|minutes?|mins?|seconds?|secs?))\s+timer", raw_clean, re.IGNORECASE)
+        if timer_m:
+            dur_str = timer_m.group(1)
+            label = timer_m.group(2).strip() if timer_m.lastindex and timer_m.lastindex >= 2 and timer_m.group(2) else ""
+            secs = _parse_duration_seconds(dur_str)
+            if secs > 0:
+                system_actions.set_timer(secs, label=label)
+                spoken = system_actions.format_duration(secs)
+                suffix = f" for {label}" if label else ""
+                return BrainReply(text=f"Timer set for {spoken}{suffix}, sir.", source="local")
 
         if q in {"thanks", "thank you", "thank you jarvis", "thanks jarvis"}:
             return BrainReply(text="You are welcome, sir.", source="local")

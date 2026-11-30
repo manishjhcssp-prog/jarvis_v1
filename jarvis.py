@@ -18,6 +18,7 @@ import audio
 from brain import JarvisBrain
 import config
 from hud_server import HudBridge, start_hud_thread
+import system_actions
 
 console = Console()
 
@@ -42,6 +43,31 @@ class JarvisApp:
         self.hud.wake_enabled = enable_voice
 
         self._wire_hud()
+        system_actions.register_timer_callback(self._on_timer_alert)
+
+    def _on_timer_alert(self, label: str, duration_seconds: int) -> None:
+        if self.stop_event.is_set():
+            return
+        spoken_dur = system_actions.format_duration(duration_seconds)
+        msg = f"Reminder, sir: {label}." if label else f"Your {spoken_dur} timer is up, sir."
+        console.print(f"\n[bold yellow]Jarvis (Timer):[/bold yellow] {msg}")
+        self.hud.add_message("jarvis", msg, meta="timer")
+        if self.enable_voice:
+            audio.play_chime("done", blocking=False)
+            with self._cmd_lock:
+                self.pause_wake_event.set()
+                try:
+                    self.hud.set_state("SPEAKING", "Timer alert...")
+                    self.voice_out.speak(msg, on_level=self.hud.set_level)
+                    detail = (
+                        "Wake word active — say 'Hey Jarvis'"
+                        if self.hud.wake_enabled
+                        else "Wake word paused — click orb or type"
+                    )
+                    self.hud.set_state("IDLE", detail)
+                finally:
+                    if self.hud.wake_enabled:
+                        self.pause_wake_event.clear()
 
     def _wire_hud(self) -> None:
         self.hud.on_text_command = lambda text: self.handle_command(text, speak_reply=True)
