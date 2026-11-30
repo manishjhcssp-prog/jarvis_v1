@@ -222,16 +222,16 @@ class JarvisBrain:
             return None
 
         if (
-            re.fullmatch(r"(what('s| is) the |tell me the )?(current )?time( right now| now)?", q)
-            or re.fullmatch(r"what time is it( right now| now)?", q)
+            re.fullmatch(r"(?:(?:what(?:'s|s| is)|watch|tell me)\s+(?:the\s+|that\s+)?)?(?:current\s+)?time(?:\s+(?:right\s+now|now))?", q)
+            or re.fullmatch(r"(?:what|watch)\s+time\s+is\s+it(?:\s+(?:right\s+now|now))?", q)
             or q == "time"
         ):
             now = datetime.now().strftime("%I:%M %p").lstrip("0")
             return BrainReply(text=f"It is {now}, sir.", source="local")
 
         if (
-            re.fullmatch(r"(what('s| is) )?(today('s)? )?date", q)
-            or re.fullmatch(r"what (date|day) is it( today)?", q)
+            re.fullmatch(r"(?:(?:what(?:'s|s| is)|watch|tell me)\s+(?:the\s+|that\s+)?)?(?:today(?:'s|s)?\s+)?date(?:\s+today)?", q)
+            or re.fullmatch(r"(?:what|watch)\s+(?:date|day)\s+is\s+it(?:\s+today)?", q)
             or q == "date"
         ):
             today = datetime.now().strftime("%A, %B %d, %Y")

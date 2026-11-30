@@ -35,6 +35,10 @@ AVAILABLE_MODELS = [
 
 # Speech-to-Text (faster-whisper)
 WHISPER_MODEL = os.environ.get("JARVIS_WHISPER_MODEL", "small.en")
+WHISPER_DEVICE = os.environ.get("JARVIS_WHISPER_DEVICE", "cuda")
+WHISPER_COMPUTE_TYPE = os.environ.get("JARVIS_WHISPER_COMPUTE", "float16")
+WHISPER_CPU_THREADS = int(os.environ.get("JARVIS_WHISPER_CPU_THREADS", "4"))
+WHISPER_NUM_WORKERS = int(os.environ.get("JARVIS_WHISPER_WORKERS", "2"))
 WHISPER_BEAM_SIZE = int(os.environ.get("JARVIS_WHISPER_BEAM", "2"))
 WHISPER_CACHE = Path.home() / ".cache" / "whisper"
 

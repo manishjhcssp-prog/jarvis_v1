@@ -586,21 +586,56 @@ class SpeechInput:
             if self._whisper is None:
                 from faster_whisper import WhisperModel
 
+                # Make PyTorch / pip NVIDIA CUDA & cuDNN DLLs discoverable for CTranslate2 on Windows
                 try:
-                    self._whisper = WhisperModel(
-                        config.WHISPER_MODEL,
-                        device="cpu",
-                        compute_type="int8",
-                        download_root=str(config.WHISPER_CACHE),
-                        local_files_only=True,
-                    )
+                    import site
+                    import torch
+
+                    dll_dirs = [os.path.join(os.path.dirname(torch.__file__), "lib")]
+                    for sp in site.getsitepackages():
+                        nvidia_dir = os.path.join(sp, "nvidia")
+                        if os.path.isdir(nvidia_dir):
+                            for pkg in os.listdir(nvidia_dir):
+                                dll_dirs.append(os.path.join(nvidia_dir, pkg, "bin"))
+                    for d in dll_dirs:
+                        if os.path.isdir(d):
+                            if hasattr(os, "add_dll_directory"):
+                                os.add_dll_directory(d)
+                            os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
                 except Exception:
-                    self._whisper = WhisperModel(
-                        config.WHISPER_MODEL,
-                        device="cpu",
-                        compute_type="int8",
-                        download_root=str(config.WHISPER_CACHE),
-                    )
+                    pass
+
+                # Try configured CUDA float16 first (with encode probe), then fall back to CPU int8
+                candidates = [
+                    (config.WHISPER_DEVICE, config.WHISPER_COMPUTE_TYPE, True),
+                    ("cpu", "int8", True),
+                    (config.WHISPER_DEVICE, config.WHISPER_COMPUTE_TYPE, False),
+                    ("cpu", "int8", False),
+                ]
+                last_err: Optional[Exception] = None
+                for dev, ctype, local_only in candidates:
+                    try:
+                        model = WhisperModel(
+                            config.WHISPER_MODEL,
+                            device=dev,
+                            compute_type=ctype,
+                            cpu_threads=config.WHISPER_CPU_THREADS,
+                            num_workers=config.WHISPER_NUM_WORKERS,
+                            download_root=str(config.WHISPER_CACHE),
+                            local_files_only=local_only,
+                        )
+                        if dev == "cuda":
+                            # Verify CUDA runtime DLLs (cublas64_12 / cudnn) actually work
+                            segs, _ = model.transcribe(np.zeros(1600, dtype=np.float32), language="en", beam_size=1)
+                            list(segs)
+                        self._whisper = model
+                        self._whisper_device = dev
+                        break
+                    except Exception as exc:
+                        last_err = exc
+                        self._whisper = None
+                if self._whisper is None and last_err is not None:
+                    raise last_err
 
             if self._oww is None or self._vad is None:
                 import openwakeword
@@ -814,22 +849,60 @@ class SpeechInput:
             return None
         return audio
 
+    def _fallback_to_cpu_whisper(self) -> None:
+        """Reload Whisper on CPU (int8) if GPU inference fails at runtime."""
+        from faster_whisper import WhisperModel
+
+        with self._load_lock:
+            for local_only in (True, False):
+                try:
+                    self._whisper = WhisperModel(
+                        config.WHISPER_MODEL,
+                        device="cpu",
+                        compute_type="int8",
+                        cpu_threads=config.WHISPER_CPU_THREADS,
+                        num_workers=config.WHISPER_NUM_WORKERS,
+                        download_root=str(config.WHISPER_CACHE),
+                        local_files_only=local_only,
+                    )
+                    self._whisper_device = "cpu"
+                    return
+                except Exception:
+                    continue
+
     def transcribe(self, audio: np.ndarray) -> str:
         """Normalize audio and transcribe 16 kHz float32 audio with Faster-Whisper."""
         self.ensure_loaded()
         assert self._whisper is not None
 
         norm = _normalize_for_whisper(audio)
-        segments, _ = self._whisper.transcribe(
-            norm,
-            language="en",
-            beam_size=config.WHISPER_BEAM_SIZE,
-            best_of=config.WHISPER_BEAM_SIZE,
-            vad_filter=False,
-            condition_on_previous_text=False,
-            initial_prompt="Hey Jarvis. Open Chrome, YouTube, VS Code, Browsentic, system status, volume.",
-        )
-        text = " ".join(seg.text.strip() for seg in segments).strip()
+        try:
+            segments, _ = self._whisper.transcribe(
+                norm,
+                language="en",
+                beam_size=config.WHISPER_BEAM_SIZE,
+                best_of=config.WHISPER_BEAM_SIZE,
+                vad_filter=False,
+                condition_on_previous_text=False,
+                initial_prompt="Hey Jarvis. What's the time? Set a timer. Play my favorite song. Open Chrome, YouTube, VS Code, system status, volume.",
+            )
+            text = " ".join(seg.text.strip() for seg in segments).strip()
+        except Exception:
+            if getattr(self, "_whisper_device", "cpu") == "cpu":
+                raise
+            self._fallback_to_cpu_whisper()
+            assert self._whisper is not None
+            segments, _ = self._whisper.transcribe(
+                norm,
+                language="en",
+                beam_size=config.WHISPER_BEAM_SIZE,
+                best_of=config.WHISPER_BEAM_SIZE,
+                vad_filter=False,
+                condition_on_previous_text=False,
+                initial_prompt="Hey Jarvis. What's the time? Set a timer. Play my favorite song. Open Chrome, YouTube, VS Code, system status, volume.",
+            )
+            text = " ".join(seg.text.strip() for seg in segments).strip()
+
         if text.lower().strip(" .,!?") in WHISPER_HALLUCINATIONS:
             return ""
         return text
