@@ -884,7 +884,7 @@ class SpeechInput:
                 best_of=config.WHISPER_BEAM_SIZE,
                 vad_filter=False,
                 condition_on_previous_text=False,
-                initial_prompt="Hey Jarvis. What's the time? Set a timer. Play my favorite song. Open Chrome, YouTube, VS Code, system status, volume.",
+                initial_prompt="Hey Jarvis. What's the time? Lock the PC. Set a timer. Play my favorite song. Open Chrome, YouTube, VS Code, system status, volume.",
             )
             text = " ".join(seg.text.strip() for seg in segments).strip()
         except Exception:
@@ -899,7 +899,7 @@ class SpeechInput:
                 best_of=config.WHISPER_BEAM_SIZE,
                 vad_filter=False,
                 condition_on_previous_text=False,
-                initial_prompt="Hey Jarvis. What's the time? Set a timer. Play my favorite song. Open Chrome, YouTube, VS Code, system status, volume.",
+                initial_prompt="Hey Jarvis. What's the time? Lock the PC. Set a timer. Play my favorite song. Open Chrome, YouTube, VS Code, system status, volume.",
             )
             text = " ".join(seg.text.strip() for seg in segments).strip()
 

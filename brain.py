@@ -417,7 +417,7 @@ class JarvisBrain:
                 source="local",
             )
 
-        if q in {"lock screen", "lock pc", "lock computer", "lock my pc", "lock my computer", "lock workstation"}:
+        if re.fullmatch(r"(?:lock|log)\s+(?:the\s+|my\s+)?(?:screen|pc|computer|workstation)", q):
             system_actions.lock_screen()
             return BrainReply(text="Workstation locked, sir.", source="local")
 
