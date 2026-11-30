@@ -7,6 +7,7 @@ from datetime import datetime
 import json
 import re
 import subprocess
+import threading
 import time
 from typing import Callable, Optional
 
@@ -54,6 +55,11 @@ class JarvisBrain:
         self.last_tokens: int = 0
         self._pending_power_action: Optional[str] = None
         self._pending_power_at: float = 0.0
+        self._agy_proc: Optional[subprocess.Popen[str]] = None
+        self._agy_lock = threading.Lock()
+        self._agy_proc_model: str = ""
+        self._agy_proc_effort: str = ""
+        self._persistent_disabled: bool = False
         self._load_session()
 
     def _load_session(self) -> None:
@@ -106,13 +112,36 @@ class JarvisBrain:
             self.effort = "medium"
         else:
             self.effort = "low"
+        self.close_persistent_agy()
         self._save_session()
 
     def reset_session(self) -> None:
         self.conversation_id = None
         self.turn_count = 0
         self.last_tokens = 0
+        self.close_persistent_agy()
         self._save_session()
+
+    def close_persistent_agy(self) -> None:
+        """Terminate the persistent agy.exe subprocess if running."""
+        with self._agy_lock:
+            proc = self._agy_proc
+            self._agy_proc = None
+            if proc is not None:
+                try:
+                    if proc.stdin:
+                        proc.stdin.close()
+                except Exception:
+                    pass
+                try:
+                    if proc.poll() is None:
+                        proc.terminate()
+                        proc.wait(timeout=2)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
 
     def try_local_command(self, text: str) -> Optional[BrainReply]:
         """Handle ultra-fast deterministic PC commands locally with zero token usage."""
@@ -495,6 +524,170 @@ class JarvisBrain:
             reply = self._run_agy(prompt, use_session=False, on_status=on_status, on_token=on_token)
         return reply
 
+    def _consume_stream_frames(
+        self,
+        stdout,
+        on_status: Optional[Callable[[str], None]],
+        on_token: Optional[Callable[[str], None]],
+        stop_on_result: bool,
+    ) -> tuple[Optional[str], list[str], Optional[str], float, int, Optional[str], bool]:
+        response_chunks: list[str] = []
+        final_response: Optional[str] = None
+        conv_id: Optional[str] = self.conversation_id
+        duration = 0.0
+        tokens = 0
+        error_msg: Optional[str] = None
+        saw_result = False
+
+        for raw_line in stdout:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                frame = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+
+            event = frame.get("event")
+            if event == "init":
+                conv_id = frame.get("conversation_id") or frame.get("init", {}).get("conversation_id") or conv_id
+            elif event == "step_update":
+                step = frame.get("step_update") or {}
+                if step.get("conversation_id"):
+                    conv_id = step["conversation_id"]
+                if step.get("step_type") == "tool" and on_status:
+                    tool_name = step.get("tool_name") or step.get("name") or "tool"
+                    on_status(f"Running {tool_name}")
+                delta = step.get("text_delta")
+                if delta:
+                    response_chunks.append(delta)
+                    if on_token:
+                        on_token(delta)
+            elif event == "result":
+                saw_result = True
+                res = frame.get("result") or frame
+                conv_id = res.get("conversation_id") or conv_id
+                duration = float(res.get("duration_seconds") or 0.0)
+                usage = res.get("usage") or {}
+                tokens = int(usage.get("total_tokens") or 0)
+                if res.get("error"):
+                    error_msg = str(res["error"])
+                elif res.get("status") and str(res["status"]).upper() != "SUCCESS":
+                    error_msg = f"Antigravity returned status {res['status']}"
+                if res.get("response"):
+                    final_response = str(res["response"]).strip()
+                if stop_on_result:
+                    break
+
+        return conv_id, response_chunks, final_response, duration, tokens, error_msg, saw_result
+
+    def _run_agy_persistent(
+        self,
+        effective_prompt: str,
+        use_session: bool,
+        on_status: Optional[Callable[[str], None]],
+        on_token: Optional[Callable[[str], None]],
+    ) -> Optional[BrainReply]:
+        """Send a turn over a persistent agy.exe stream-json process to keep MCP alive."""
+        with self._agy_lock:
+            needs_restart = (
+                self._agy_proc is None
+                or self._agy_proc.poll() is not None
+                or self._agy_proc_model != self.model
+                or self._agy_proc_effort != self.effort
+            )
+            if needs_restart:
+                if self._agy_proc is not None:
+                    try:
+                        self._agy_proc.terminate()
+                    except Exception:
+                        pass
+                    self._agy_proc = None
+
+                cmd = [
+                    config.AGY_BIN,
+                    "--input-format",
+                    "stream-json",
+                    "--output-format",
+                    "stream-json",
+                    "--print-timeout",
+                    f"{config.AGY_TIMEOUT_SECONDS}s",
+                    "--dangerously-skip-permissions",
+                    "--disable-slash-commands",
+                    "--model",
+                    self.model,
+                    "--effort",
+                    self.effort,
+                ]
+                if use_session and self.conversation_id:
+                    cmd.extend(["--conversation", self.conversation_id])
+
+                try:
+                    self._agy_proc = subprocess.Popen(
+                        cmd,
+                        cwd=str(config.BASE_DIR),
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        bufsize=1,
+                    )
+                    self._agy_proc_model = self.model
+                    self._agy_proc_effort = self.effort
+                except FileNotFoundError:
+                    return BrainReply(
+                        text=f"Antigravity CLI was not found at {config.AGY_BIN}.",
+                        source="error",
+                    )
+                except Exception:
+                    self._agy_proc = None
+                    return None
+
+            proc = self._agy_proc
+            assert proc is not None and proc.stdin is not None and proc.stdout is not None
+            try:
+                payload = {
+                    "event": "user",
+                    "message": {"role": "user", "content": effective_prompt},
+                }
+                proc.stdin.write(json.dumps(payload) + "\n")
+                proc.stdin.flush()
+                conv_id, response_chunks, final_response, duration, tokens, error_msg, saw_result = (
+                    self._consume_stream_frames(proc.stdout, on_status, on_token, stop_on_result=True)
+                )
+            except Exception:
+                self._agy_proc = None
+                return None
+
+        if not saw_result or (error_msg and "stream input" in error_msg.lower()):
+            self.close_persistent_agy()
+            self._persistent_disabled = True
+            return None
+
+        if conv_id and not error_msg:
+            self.conversation_id = conv_id
+            self.turn_count += 1
+            if tokens:
+                self.last_tokens = tokens
+            self._save_session()
+
+        if error_msg:
+            return BrainReply(text=error_msg, source="error", conversation_id=conv_id, duration_seconds=duration, tokens=tokens)
+
+        text = final_response or "".join(response_chunks).strip()
+        if not text:
+            return BrainReply(text="Done, sir.", source="agy", conversation_id=conv_id, duration_seconds=duration, tokens=tokens)
+
+        return BrainReply(
+            text=text,
+            source="agy",
+            conversation_id=conv_id,
+            duration_seconds=duration,
+            tokens=tokens,
+        )
+
     def _run_agy(
         self,
         prompt: str,
@@ -508,6 +701,11 @@ class JarvisBrain:
             mem_ctx = system_actions.format_memory_context()
             if mem_ctx:
                 effective_prompt = f"[Saved User Memory: {mem_ctx}]\n\n{prompt}"
+
+        if not self._persistent_disabled:
+            persistent_reply = self._run_agy_persistent(effective_prompt, use_session, on_status, on_token)
+            if persistent_reply is not None:
+                return persistent_reply
 
         cmd = [
             config.AGY_BIN,
@@ -546,50 +744,10 @@ class JarvisBrain:
         except Exception as exc:
             return BrainReply(text=f"Failed to launch Antigravity CLI: {exc}", source="error")
 
-        response_chunks: list[str] = []
-        final_response: Optional[str] = None
-        conv_id: Optional[str] = self.conversation_id
-        duration = 0.0
-        tokens = 0
-        error_msg: Optional[str] = None
-
         assert proc.stdout is not None
-        for raw_line in proc.stdout:
-            line = raw_line.strip()
-            if not line:
-                continue
-            try:
-                frame = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-
-            event = frame.get("event")
-            if event == "init":
-                conv_id = frame.get("conversation_id") or frame.get("init", {}).get("conversation_id") or conv_id
-            elif event == "step_update":
-                step = frame.get("step_update") or {}
-                if step.get("conversation_id"):
-                    conv_id = step["conversation_id"]
-                if step.get("step_type") == "tool" and on_status:
-                    tool_name = step.get("tool_name") or step.get("name") or "tool"
-                    on_status(f"Running {tool_name}")
-                delta = step.get("text_delta")
-                if delta:
-                    response_chunks.append(delta)
-                    if on_token:
-                        on_token(delta)
-            elif event == "result":
-                res = frame.get("result") or frame
-                conv_id = res.get("conversation_id") or conv_id
-                duration = float(res.get("duration_seconds") or 0.0)
-                usage = res.get("usage") or {}
-                tokens = int(usage.get("total_tokens") or 0)
-                if res.get("error"):
-                    error_msg = str(res["error"])
-                elif res.get("status") and str(res["status"]).upper() != "SUCCESS":
-                    error_msg = f"Antigravity returned status {res['status']}"
-                if res.get("response"):
-                    final_response = str(res["response"]).strip()
+        conv_id, response_chunks, final_response, duration, tokens, error_msg, _ = self._consume_stream_frames(
+            proc.stdout, on_status, on_token, stop_on_result=False
+        )
 
         stderr_tail = ""
         if proc.stderr is not None:

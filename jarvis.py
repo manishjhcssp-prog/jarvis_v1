@@ -315,6 +315,7 @@ class JarvisApp:
         self._console_loop()
         self.stop_event.set()
         self.voice_out.stop()
+        self.brain.close_persistent_agy()
         console.print("[cyan]Jarvis offline.[/cyan]")
 
 
