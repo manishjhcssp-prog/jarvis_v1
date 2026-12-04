@@ -17,17 +17,14 @@ CAPTURES_DIR.mkdir(parents=True, exist_ok=True)
 # Antigravity CLI brain
 _DEFAULT_AGY = Path.home() / "AppData" / "Local" / "agy" / "bin" / "agy.exe"
 AGY_BIN = os.environ.get("JARVIS_AGY_BIN") or shutil.which("agy") or str(_DEFAULT_AGY)
-DEFAULT_MODEL = os.environ.get("JARVIS_MODEL", "gemini-3.8-flash-low")
+DEFAULT_MODEL = os.environ.get("JARVIS_MODEL", "gemini-4-hydrogen-low")
 DEFAULT_EFFORT = os.environ.get("JARVIS_EFFORT", "low")
 AGY_TIMEOUT_SECONDS = int(os.environ.get("JARVIS_AGY_TIMEOUT", "180"))
 MAX_SESSION_TURNS = int(os.environ.get("JARVIS_MAX_SESSION_TURNS", "8"))
 MAX_SESSION_TOKENS = int(os.environ.get("JARVIS_MAX_SESSION_TOKENS", "40000"))
 
 AVAILABLE_MODELS = [
-    ("gemini-3.8-flash-low", "Gemini 3.8 Flash (Low · Fastest)"),
-    ("gemini-3.8-flash-medium", "Gemini 3.8 Flash (Medium)"),
-    ("gemini-3.8-flash-high", "Gemini 3.8 Flash (High)"),
-    ("gemini-4-hydrogen-low", "Gemini 4 Hydrogen (Low)"),
+    ("gemini-4-hydrogen-low", "Gemini 4 Hydrogen (Low · Fastest)"),
     ("gemini-4-hydrogen-medium", "Gemini 4 Hydrogen (Medium)"),
     ("gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)"),
     ("gemini-4-hydrogen-xhigh", "Gemini 4 Hydrogen (XHigh)"),

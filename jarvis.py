@@ -137,12 +137,28 @@ class JarvisApp:
                 first_token_s: Optional[float] = None
                 first_audio_s: Optional[float] = None
                 speech_stream = None
+                barge_stop = threading.Event()
+                barge_thread: Optional[threading.Thread] = None
+
+                def _barge_worker() -> None:
+                    assert self.speech_in is not None
+                    action = self.speech_in.wait_for_barge_in(
+                        is_active=lambda: not barge_stop.is_set() and not self.stop_event.is_set() and self.voice_out.is_speaking
+                    )
+                    if action in ("wake", "stop"):
+                        console.print(f"[dim]  · Voice barge-in ({action})[/dim]")
+                        self.voice_out.stop()
+                        if action == "wake":
+                            self.trigger_mic_event.set()
 
                 if speak_reply and self.enable_voice:
                     def on_audio_start() -> None:
-                        nonlocal first_audio_s
+                        nonlocal first_audio_s, barge_thread
                         first_audio_s = time.perf_counter() - t_ask
                         self.hud.set_state("SPEAKING", "Responding aloud...")
+                        if self.speech_in is not None and self.hud.wake_enabled and barge_thread is None:
+                            barge_thread = threading.Thread(target=_barge_worker, daemon=True)
+                            barge_thread.start()
 
                     speech_stream = self.voice_out.start_stream(
                         on_level=self.hud.set_level,
@@ -181,6 +197,9 @@ class JarvisApp:
 
                 if speech_stream is not None:
                     speech_stream.finish(fallback_text=reply.text)
+                    barge_stop.set()
+                    if barge_thread is not None:
+                        barge_thread.join(timeout=1.5)
                     if first_audio_s is not None:
                         ttft = f"first-token={first_token_s:.2f}s, " if first_token_s is not None else ""
                         console.print(f"[dim]  · Audio latency: {ttft}first-audio={first_audio_s:.2f}s[/dim]")
@@ -193,6 +212,9 @@ class JarvisApp:
                 self.hud.set_state("IDLE", detail)
                 return reply.text
             finally:
+                barge_stop.set()
+                if barge_thread is not None and barge_thread.is_alive():
+                    barge_thread.join(timeout=1.0)
                 if self.hud.wake_enabled:
                     self.pause_wake_event.clear()
 

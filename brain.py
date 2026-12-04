@@ -524,6 +524,68 @@ class JarvisBrain:
             reply = self._run_agy(prompt, use_session=False, on_status=on_status, on_token=on_token)
         return reply
 
+    def _format_cool_error(self, raw_error: str) -> str:
+        """Translate raw CLI/network errors into crisp, in-character J.A.R.V.I.S. responses."""
+        low = (raw_error or "").lower()
+        if any(
+            k in low
+            for k in (
+                "no such host",
+                "name or service not known",
+                "getaddrinfo",
+                "failed to connect",
+                "connection refused",
+                "connection reset",
+                "network is unreachable",
+                "no internet",
+                "offline",
+                "dial tcp",
+                "tls handshake",
+                "timed out",
+                "timeout",
+                "unavailable",
+                "econnrefused",
+                "enotfound",
+            )
+        ):
+            return (
+                "I'm unable to reach the cloud uplink at the moment, sir — your connection appears to be offline. "
+                "Local PC controls, timers, and memory remain fully operational."
+            )
+        if any(k in low for k in ("invalid model", "model not found", "not supported for model", "unknown model", "unsupported model")):
+            return (
+                f"The {self.model} neural core isn't available right now, sir. "
+                "Please switch to another model in the HUD, or I can handle local PC commands."
+            )
+        if any(k in low for k in ("quota", "rate limit", "resource_exhausted", "429", "credits", "capacity")):
+            return (
+                "Your Antigravity uplink quota is temporarily at capacity, sir. "
+                "Try another model or refresh your account, while local PC controls remain active."
+            )
+        if any(k in low for k in ("unauthenticated", "unauthorized", "401", "login", "credential", "auth")):
+            return "My Antigravity uplink credentials need refreshing, sir. Please run 'agy' in a terminal to sign back in."
+        return "I hit a brief uplink hiccup, sir. Please try again or switch models in the HUD."
+
+    def _build_agy_cmd(self, base_args: list[str], use_session: bool) -> list[str]:
+        cmd = [
+            config.AGY_BIN,
+            *base_args,
+            "--output-format",
+            "stream-json",
+            "--print-timeout",
+            f"{config.AGY_TIMEOUT_SECONDS}s",
+            "--dangerously-skip-permissions",
+            "--disable-slash-commands",
+            "--model",
+            self.model,
+        ]
+        # Models like gemini-4-hydrogen-medium encode effort in their ID and reject --effort
+        if not self.model.endswith(("-low", "-medium", "-high", "-xhigh")):
+            cmd.extend(["--effort", self.effort])
+        if use_session and self.conversation_id:
+            cmd.extend(["--conversation", self.conversation_id])
+        return cmd
+
     def _consume_stream_frames(
         self,
         stdout,
@@ -604,23 +666,7 @@ class JarvisBrain:
                         pass
                     self._agy_proc = None
 
-                cmd = [
-                    config.AGY_BIN,
-                    "--input-format",
-                    "stream-json",
-                    "--output-format",
-                    "stream-json",
-                    "--print-timeout",
-                    f"{config.AGY_TIMEOUT_SECONDS}s",
-                    "--dangerously-skip-permissions",
-                    "--disable-slash-commands",
-                    "--model",
-                    self.model,
-                    "--effort",
-                    self.effort,
-                ]
-                if use_session and self.conversation_id:
-                    cmd.extend(["--conversation", self.conversation_id])
+                cmd = self._build_agy_cmd(["--input-format", "stream-json"], use_session=use_session)
 
                 try:
                     self._agy_proc = subprocess.Popen(
@@ -674,7 +720,13 @@ class JarvisBrain:
             self._save_session()
 
         if error_msg:
-            return BrainReply(text=error_msg, source="error", conversation_id=conv_id, duration_seconds=duration, tokens=tokens)
+            return BrainReply(
+                text=self._format_cool_error(error_msg),
+                source="error",
+                conversation_id=conv_id,
+                duration_seconds=duration,
+                tokens=tokens,
+            )
 
         text = final_response or "".join(response_chunks).strip()
         if not text:
@@ -707,23 +759,7 @@ class JarvisBrain:
             if persistent_reply is not None:
                 return persistent_reply
 
-        cmd = [
-            config.AGY_BIN,
-            "-p",
-            effective_prompt,
-            "--output-format",
-            "stream-json",
-            "--print-timeout",
-            f"{config.AGY_TIMEOUT_SECONDS}s",
-            "--dangerously-skip-permissions",
-            "--disable-slash-commands",
-            "--model",
-            self.model,
-            "--effort",
-            self.effort,
-        ]
-        if use_session and self.conversation_id:
-            cmd.extend(["--conversation", self.conversation_id])
+        cmd = self._build_agy_cmd(["-p", effective_prompt], use_session=use_session)
 
         try:
             proc = subprocess.Popen(
@@ -762,12 +798,18 @@ class JarvisBrain:
             self._save_session()
 
         if error_msg:
-            return BrainReply(text=error_msg, source="error", conversation_id=conv_id, duration_seconds=duration, tokens=tokens)
+            return BrainReply(
+                text=self._format_cool_error(error_msg),
+                source="error",
+                conversation_id=conv_id,
+                duration_seconds=duration,
+                tokens=tokens,
+            )
 
         text = final_response or "".join(response_chunks).strip()
         if not text:
             if stderr_tail:
-                return BrainReply(text=f"Antigravity CLI error: {stderr_tail[:240]}", source="error")
+                return BrainReply(text=self._format_cool_error(stderr_tail), source="error")
             return BrainReply(text="Done, sir.", source="agy", conversation_id=conv_id, duration_seconds=duration, tokens=tokens)
 
         return BrainReply(

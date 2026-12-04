@@ -775,6 +775,90 @@ class SpeechInput:
 
         return "stop", None
 
+    def wait_for_barge_in(
+        self,
+        is_active: Callable[[], bool],
+    ) -> Optional[str]:
+        """
+        Monitor mic while Jarvis is speaking to support hands-free barge-in.
+        Returns:
+          "wake" - user said 'Hey Jarvis' (stop speaking & listen for command)
+          "stop" - user said 'Stop' / 'Silence' / 'Quiet' (stop speaking only)
+          None   - speech finished naturally
+        """
+        if self._oww is None or self._vad is None or self._wake_model_key is None:
+            return None
+
+        native_chunk = max(1, int(round(config.WAKE_CHUNK_SAMPLES * self.native_sr / config.SAMPLE_RATE)))
+        agc = _AdaptiveGain()
+        self._oww.reset()
+        self._vad.reset_states()
+
+        vad_history = collections.deque(maxlen=6)
+        pre_roll = collections.deque(maxlen=4)
+        speech_frames: list[np.ndarray] = []
+        speech_active = False
+        speech_chunks = 0
+        silence_chunks = 0
+        barge_oww_thresh = max(0.30, config.WAKEWORD_THRESHOLD + 0.08)
+        stop_words = {"stop", "quiet", "shut up", "silence", "stop speaking", "cancel", "jarvis stop"}
+
+        try:
+            with sd.InputStream(
+                device=self.device_idx,
+                samplerate=self.native_sr,
+                channels=self.native_ch,
+                dtype="float32",
+                blocksize=native_chunk,
+            ) as stream:
+                while is_active():
+                    frame_f32 = self._read_16k_frame(stream, native_chunk)
+                    rms = float(np.sqrt(np.mean(frame_f32 * frame_f32)))
+                    pcm_i16 = agc.process_to_int16(frame_f32)
+                    vad_n = (len(pcm_i16) // 640) * 640
+                    vad_prob = float(self._vad.predict(pcm_i16[:vad_n], frame_size=640)) if vad_n >= 640 else 0.0
+                    vad_history.append(vad_prob)
+
+                    oww_pcm = pcm_i16[:1280] if len(pcm_i16) >= 1280 else np.pad(pcm_i16, (0, 1280 - len(pcm_i16)))
+                    scores = self._oww.predict(oww_pcm)
+                    oww_score = float(scores.get(self._wake_model_key, 0.0))
+
+                    if oww_score >= barge_oww_thresh and max(vad_history) >= 0.25:
+                        self._oww.reset()
+                        return "wake"
+
+                    # Higher energy gate so speaker echo doesn't trigger short-word stop check
+                    is_loud_voice = vad_prob >= 0.50 and rms >= max(0.018, config.MIN_SPEECH_RMS * 4.0)
+                    if not speech_active:
+                        pre_roll.append(frame_f32)
+                        if is_loud_voice:
+                            speech_active = True
+                            speech_frames = list(pre_roll)
+                            speech_chunks = 1
+                            silence_chunks = 0
+                    else:
+                        speech_frames.append(frame_f32)
+                        if is_loud_voice:
+                            speech_chunks += 1
+                            silence_chunks = 0
+                        else:
+                            silence_chunks += 1
+
+                        if (silence_chunks >= 5 or len(speech_frames) >= 24) and speech_chunks >= 2:
+                            segment = np.concatenate(speech_frames)
+                            speech_active = False
+                            speech_frames = []
+                            speech_chunks = 0
+                            silence_chunks = 0
+                            text = self.transcribe(segment).lower().strip(" .,!?")
+                            if text in stop_words:
+                                return "stop"
+                            if WAKE_PHRASE_RE.match(text):
+                                return "wake"
+        except Exception:
+            return None
+        return None
+
     def record_utterance(
         self,
         stop_event: threading.Event,
