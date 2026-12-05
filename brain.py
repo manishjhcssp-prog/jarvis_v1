@@ -60,7 +60,7 @@ class JarvisBrain:
         self._agy_lock = threading.RLock()
         self._agy_proc_model: str = ""
         self._agy_proc_effort: str = ""
-        self._persistent_disabled: bool = True
+        self._persistent_disabled: bool = False
         self._load_session()
 
     def _load_session(self) -> None:

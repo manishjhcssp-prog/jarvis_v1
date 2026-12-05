@@ -156,8 +156,26 @@
     }
     body[data-state="THINKING"] .core {
       background: radial-gradient(circle, #fef3c7 0%, #f59e0b 55%, #b45309 100%);
-      box-shadow: 0 0 42px rgba(245, 158, 11, 0.8);
-      animation: pulse 1.1s ease-in-out infinite;
+      box-shadow: 0 0 46px rgba(245, 158, 11, 0.9), 0 0 80px rgba(245, 158, 11, 0.35);
+      animation: pulse 0.95s ease-in-out infinite;
+    }
+    body[data-state="THINKING"] .ring.r1 {
+      border-color: rgba(251, 191, 36, 0.75);
+      animation: spin 3.2s linear infinite;
+    }
+    body[data-state="THINKING"] .ring.r2 {
+      border-color: rgba(245, 158, 11, 0.85);
+      border-top-color: transparent;
+      border-bottom-color: transparent;
+      animation: spinRev 1.8s linear infinite;
+    }
+    body[data-state="THINKING"] .ring.r3 {
+      border-color: rgba(251, 191, 36, 0.55);
+      animation: ripple 1.5s ease-out infinite;
+    }
+    body[data-state="THINKING"] .status-label {
+      color: #fbbf24;
+      animation: pulseText 1.2s ease-in-out infinite;
     }
     body[data-state="SPEAKING"] .core {
       background: radial-gradient(circle, #f3e8ff 0%, #a78bfa 55%, #5b21b6 100%);
@@ -166,7 +184,12 @@
 
     @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
     @keyframes spinRev { from { transform: rotate(360deg); } to { transform: rotate(0deg); } }
-    @keyframes pulse { 0%, 100% { transform: scale(0.95); } 50% { transform: scale(1.08); } }
+    @keyframes pulse { 0%, 100% { transform: scale(0.94); } 50% { transform: scale(1.1); } }
+    @keyframes ripple {
+      0% { transform: scale(0.92); opacity: 0.9; }
+      100% { transform: scale(1.42); opacity: 0; }
+    }
+    @keyframes pulseText { 0%, 100% { opacity: 0.7; } 50% { opacity: 1; } }
 
     .status-label {
       font-size: 13px;
@@ -231,6 +254,39 @@
       margin-top: 6px;
       font-size: 11px;
       color: var(--muted);
+    }
+    .msg.thinking-bubble {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      border-color: rgba(245, 158, 11, 0.4);
+      background: linear-gradient(90deg, rgba(15, 23, 42, 0.92), rgba(245, 158, 11, 0.08), rgba(15, 23, 42, 0.92));
+      background-size: 200% 100%;
+      animation: shimmer 1.8s linear infinite;
+      color: #fde68a;
+    }
+    .thinking-dots {
+      display: inline-flex;
+      gap: 5px;
+      align-items: center;
+    }
+    .thinking-dots span {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #fbbf24;
+      box-shadow: 0 0 8px rgba(251, 191, 36, 0.8);
+      animation: bounceDot 1.1s ease-in-out infinite;
+    }
+    .thinking-dots span:nth-child(2) { animation-delay: 0.16s; }
+    .thinking-dots span:nth-child(3) { animation-delay: 0.32s; }
+    @keyframes bounceDot {
+      0%, 80%, 100% { transform: translateY(0) scale(0.8); opacity: 0.45; }
+      40% { transform: translateY(-5px) scale(1.15); opacity: 1; }
+    }
+    @keyframes shimmer {
+      0% { background-position: 200% 0; }
+      100% { background-position: -200% 0; }
     }
 
     footer {
@@ -321,9 +377,30 @@
     const wakeToggle = document.getElementById('wakeToggle');
     const coreOrb = document.getElementById('coreOrb');
     let streamingEl = null;
+    let thinkingEl = null;
     let wakeEnabled = true;
 
+    function showThinking(label = 'Thinking...') {
+      if (streamingEl) return;
+      if (!thinkingEl) {
+        thinkingEl = document.createElement('div');
+        thinkingEl.className = 'msg jarvis thinking-bubble';
+        thinkingEl.innerHTML = '<div class="thinking-dots"><span></span><span></span><span></span></div><span class="thinking-text"></span>';
+        chatLog.appendChild(thinkingEl);
+      }
+      thinkingEl.querySelector('.thinking-text').textContent = label;
+      chatLog.scrollTop = chatLog.scrollHeight;
+    }
+
+    function hideThinking() {
+      if (thinkingEl) {
+        thinkingEl.remove();
+        thinkingEl = null;
+      }
+    }
+
     function addMsg(role, text, meta = '') {
+      hideThinking();
       streamingEl = null;
       const div = document.createElement('div');
       div.className = `msg ${role}`;
@@ -391,19 +468,27 @@
 
         chatLog.innerHTML = '';
         (msg.messages || []).forEach((m) => addMsg(m.role, m.text, m.meta));
+        if (msg.state === 'THINKING') showThinking(msg.detail || 'Thinking...');
         updateStats(msg.stats);
       } else if (msg.type === 'state') {
         document.body.dataset.state = msg.state;
         document.getElementById('stateLabel').textContent = msg.state;
         if (msg.detail) document.getElementById('stateDetail').textContent = msg.detail;
+        if (msg.state === 'THINKING') {
+          showThinking(msg.detail || 'Thinking...');
+        } else {
+          hideThinking();
+        }
       } else if (msg.type === 'level') {
         const scale = 1 + Math.min(0.32, (msg.level || 0) * 0.35);
         coreOrb.style.transform = `scale(${scale.toFixed(3)})`;
       } else if (msg.type === 'token') {
+        hideThinking();
         if (!streamingEl) streamingEl = addMsg('jarvis', '');
         streamingEl.textContent += msg.delta;
         chatLog.scrollTop = chatLog.scrollHeight;
       } else if (msg.type === 'message') {
+        hideThinking();
         if (msg.role === 'jarvis' && streamingEl) {
           streamingEl.textContent = msg.text;
           if (msg.meta) {
