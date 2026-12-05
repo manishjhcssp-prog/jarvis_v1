@@ -354,7 +354,7 @@ class JarvisApp:
             start_hud_thread(self.hud)
             time.sleep(0.4)
             if open_hud:
-                webbrowser.open(f"http://{config.HUD_HOST}:{config.HUD_PORT}")
+                system_actions.open_hud_window(f"http://{config.HUD_HOST}:{config.HUD_PORT}")
 
         if self.enable_voice:
             vt = threading.Thread(target=self._voice_loop, daemon=True)

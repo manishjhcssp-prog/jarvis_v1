@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 from datetime import datetime
+import ipaddress
 import json
 import os
 import re
@@ -43,11 +44,6 @@ APP_ALIASES: dict[str, tuple[str, list[str]]] = {
     "calc": ("calc.exe", []),
     "explorer": ("explorer.exe", []),
     "file explorer": ("explorer.exe", []),
-    "terminal": ("wt.exe", []),
-    "windows terminal": ("wt.exe", []),
-    "powershell": ("powershell.exe", []),
-    "cmd": ("cmd.exe", []),
-    "command prompt": ("cmd.exe", []),
     "task manager": ("taskmgr.exe", []),
     "taskmgr": ("taskmgr.exe", []),
     "paint": ("mspaint.exe", []),
@@ -147,11 +143,103 @@ def media_control(action: str) -> dict[str, Any]:
     return {"ok": True, "action": action}
 
 
+def _find_chrome_exe() -> Optional[str]:
+    """Locate Google Chrome executable on Windows."""
+    found = shutil.which("chrome.exe") or shutil.which("chrome")
+    if found:
+        return found
+    for candidate in (
+        os.path.expandvars(r"%ProgramFiles%\Google\Chrome\Application\chrome.exe"),
+        os.path.expandvars(r"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe"),
+        os.path.expandvars(r"%LocalAppData%\Google\Chrome\Application\chrome.exe"),
+    ):
+        if os.path.exists(candidate):
+            return candidate
+    return None
+
+
+def _chrome_profile_exists(profile_dir: str) -> bool:
+    """Verify the dedicated Chrome profile directory exists so Chrome never auto-creates or leaks."""
+    if not profile_dir or profile_dir.startswith("-") or any(c in profile_dir for c in ("/", "\\", "..")):
+        return False
+    user_data = os.path.expandvars(r"%LocalAppData%\Google\Chrome\User Data")
+    return os.path.isdir(os.path.join(user_data, profile_dir))
+
+
+def _validate_http_url(raw_url: str) -> tuple[bool, str]:
+    """Normalize bare domains to https:// and reject non-http(s), loopback/private IPs, or CLI switches."""
+    target = (raw_url or "").strip()
+    if not target or target.startswith("-") or any(c in target for c in ("\r", "\n", "\x00")):
+        return False, "Invalid or unsafe URL"
+    if "://" not in target:
+        if target.lower().startswith(("javascript:", "data:", "file:", "ms-", "vbscript:", "about:")):
+            return False, "Unsupported URI scheme"
+        target = "https://" + target
+    parsed = urllib.parse.urlparse(target)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return False, "Only http:// and https:// URLs are allowed"
+    host = (parsed.hostname or "").strip().lower()
+    if not host or host in {"localhost", "localhost.localdomain"} or host.endswith(".local"):
+        return False, "Loopback/local hostnames are not allowed"
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_unspecified:
+            return False, "Private or loopback IP addresses are not allowed"
+    except ValueError:
+        pass
+    return True, target
+
+
+def open_hud_window(url: str) -> bool:
+    """Open the local HUD in an isolated Chrome app-mode window outside Profile 14."""
+    chrome = _find_chrome_exe()
+    if not chrome:
+        return bool(webbrowser.open(url))
+    subprocess.Popen(
+        [chrome, f"--app={url}"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
+    )
+    return True
+
+
+def _open_in_jarvis_chrome(url: Optional[str] = None) -> tuple[bool, str]:
+    """Open Chrome (and optional validated URL) strictly in Jarvis's dedicated Chrome profile (fail-closed)."""
+    chrome = _find_chrome_exe()
+    if not chrome:
+        return False, "Google Chrome executable was not found"
+    if not _chrome_profile_exists(config.CHROME_PROFILE_DIR):
+        return False, f"Dedicated Chrome profile '{config.CHROME_PROFILE_DIR}' was not found"
+
+    cmd = [chrome, f"--profile-directory={config.CHROME_PROFILE_DIR}"]
+    if url is not None:
+        ok, clean_url = _validate_http_url(url)
+        if not ok:
+            return False, clean_url
+        cmd.extend(["--", clean_url])
+
+    subprocess.Popen(
+        cmd,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
+    )
+    return True, "ok"
+
+
 def open_application(name_or_path: str) -> dict[str, Any]:
-    """Launch a Windows application by friendly alias, executable name, URI, or path."""
+    """Launch an allow-listed Windows desktop application by friendly alias."""
     raw = name_or_path.strip()
     key = raw.lower()
-    target, args = APP_ALIASES.get(key, (raw, []))
+    if key in {"chrome", "google chrome"}:
+        ok, detail = _open_in_jarvis_chrome()
+        if ok:
+            return {"ok": True, "launched": f"chrome ({config.CHROME_PROFILE_DIR})"}
+        return {"ok": False, "error": detail}
+    if key not in APP_ALIASES:
+        return {"ok": False, "error": f"Application '{raw}' is not in the allow-list"}
+    target, args = APP_ALIASES[key]
 
     try:
         if target.endswith(":"):
@@ -176,12 +264,14 @@ def open_application(name_or_path: str) -> dict[str, Any]:
 
 
 def open_url(url: str) -> dict[str, Any]:
-    """Open an HTTP(S) URL in the default browser."""
-    target = url.strip()
-    if not target.startswith(("http://", "https://")):
-        target = "https://" + target
-    ok = webbrowser.open(target)
-    return {"ok": bool(ok), "url": target}
+    """Open a validated HTTP(S) URL in Jarvis's dedicated Chrome profile (fail-closed)."""
+    ok_url, clean_or_err = _validate_http_url(url)
+    if not ok_url:
+        return {"ok": False, "error": clean_or_err}
+    ok, detail = _open_in_jarvis_chrome(clean_or_err)
+    if not ok:
+        return {"ok": False, "error": detail}
+    return {"ok": True, "url": clean_or_err, "profile": config.CHROME_PROFILE_DIR}
 
 
 def play_youtube(query: str) -> dict[str, Any]:
@@ -206,8 +296,10 @@ def play_youtube(query: str) -> dict[str, Any]:
         video_id = None
 
     target_url = f"https://www.youtube.com/watch?v={video_id}&autoplay=1" if video_id else search_url
-    ok = webbrowser.open(target_url)
-    return {"ok": bool(ok), "query": q, "video_id": video_id, "url": target_url}
+    ok, detail = _open_in_jarvis_chrome(target_url)
+    if not ok:
+        return {"ok": False, "error": detail}
+    return {"ok": True, "query": q, "video_id": video_id, "url": target_url, "profile": config.CHROME_PROFILE_DIR}
 
 
 def manage_window(action: str, title_query: str = "") -> dict[str, Any]:

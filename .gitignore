@@ -14,7 +14,9 @@ captures/
 models/*.onnx
 models/*.onnx.json
 
-# OS / Editor
+# OS / Editor / Env
+.env
+.env.*
 .DS_Store
 Thumbs.db
 .vscode/

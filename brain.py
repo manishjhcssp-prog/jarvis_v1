@@ -5,9 +5,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 import json
+from pathlib import Path
 import queue
 import re
 import subprocess
+import sys
 import threading
 import time
 from typing import Callable, Optional
@@ -138,23 +140,44 @@ class JarvisBrain:
         self.cancel_current()
         self._save_session()
 
+    @staticmethod
+    def _kill_proc_tree(proc: subprocess.Popen[str]) -> None:
+        """Terminate a process and all its child MCP processes (Node/Python) on Windows."""
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+        except Exception:
+            pass
+        if proc.poll() is not None:
+            return
+        if sys.platform == "win32":
+            try:
+                subprocess.run(
+                    ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=4,
+                )
+                return
+            except Exception:
+                pass
+        try:
+            proc.terminate()
+            proc.wait(timeout=2)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
     def cancel_current(self) -> None:
-        """Cancel any in-flight agy.exe turn and terminate the worker without waiting on _agy_lock."""
+        """Cancel any in-flight agy.exe turn and terminate the worker tree without waiting on _agy_lock."""
         self._cancel.set()
         proc = self._agy_proc
         self._agy_proc = None
         self._agy_q = None
         if proc is not None:
-            try:
-                if proc.stdin:
-                    proc.stdin.close()
-            except Exception:
-                pass
-            try:
-                if proc.poll() is None:
-                    proc.terminate()
-            except Exception:
-                pass
+            self._kill_proc_tree(proc)
 
     def check_cli_connection(self) -> dict[str, object]:
         """Verify agy.exe CLI availability and persistent worker status with zero tokens."""
@@ -190,26 +213,13 @@ class JarvisBrain:
             return {"ok": False, "detail": f"CLI check failed: {exc}"}
 
     def close_persistent_agy(self) -> None:
-        """Terminate the persistent agy.exe subprocess if running."""
+        """Terminate the persistent agy.exe subprocess tree if running."""
         with self._agy_lock:
             proc = self._agy_proc
             self._agy_proc = None
             self._agy_q = None
             if proc is not None:
-                try:
-                    if proc.stdin:
-                        proc.stdin.close()
-                except Exception:
-                    pass
-                try:
-                    if proc.poll() is None:
-                        proc.terminate()
-                        proc.wait(timeout=2)
-                except Exception:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
+                self._kill_proc_tree(proc)
 
     def try_local_command(self, text: str) -> Optional[BrainReply]:
         """Handle ultra-fast deterministic PC commands locally with zero token usage."""
@@ -242,7 +252,8 @@ class JarvisBrain:
             msg = "Scheduled shutdown cancelled, sir." if res.get("ok") else "No active shutdown was scheduled, sir."
             return BrainReply(text=msg, source="local")
 
-        if _POWER_VERB_RE.search(q) and (_POWER_OBJ_RE.search(q) or len(words) <= 3):
+        _NON_POWER_TARGETS = {"wifi", "wi-fi", "bluetooth", "chrome", "spotify", "music", "audio", "mic", "microphone", "volume", "sound", "light", "lights", "fan", "ac"}
+        if _POWER_VERB_RE.search(q) and (_POWER_OBJ_RE.search(q) or (len(words) <= 2 and not any(w in _NON_POWER_TARGETS for w in words))):
             action = "restart" if re.search(r"restart|reboot", q) else "sleep" if re.search(r"hibernate|sleep", q) else "shutdown"
             self._pending_power_action = action
             self._pending_power_at = time.monotonic()
@@ -640,6 +651,7 @@ class JarvisBrain:
         return "I hit a brief uplink hiccup, sir. Please try again or switch models in the HUD."
 
     def _build_agy_cmd(self, base_args: list[str], use_session: bool) -> list[str]:
+        home_rel = "/" + Path.home().relative_to(Path.home().anchor).as_posix()
         safety_settings = json.dumps(
             {
                 "toolPermission": "request-review",
@@ -651,8 +663,8 @@ class JarvisBrain:
                     "deny": [
                         "command(*)",
                         "write_file(*)",
-                        "read_file(/Users/manis/.ssh)",
-                        "read_file(/Users/manis/AppData/Local/Google/Chrome/User Data)",
+                        f"read_file({home_rel}/.ssh)",
+                        f"read_file({home_rel}/AppData/Local/Google/Chrome/User Data)",
                         "read_file(*.env)",
                     ],
                 },
@@ -664,7 +676,7 @@ class JarvisBrain:
             "--output-format",
             "stream-json",
             "--print-timeout",
-            f"{config.AGY_TIMEOUT_SECONDS}s",
+            "330s",
             "--settings",
             safety_settings,
             "--disable-slash-commands",
@@ -810,8 +822,8 @@ class JarvisBrain:
         on_token: Optional[Callable[[str], None]],
     ) -> Optional[BrainReply]:
         """Send a turn over a persistent agy.exe stream-json process to keep MCP alive."""
-        self._cancel.clear()
         with self._agy_lock:
+            self._cancel.clear()
             # Drain any stale frames; if a None sentinel is present, the process died between turns
             saw_eof = False
             if self._agy_q is not None:

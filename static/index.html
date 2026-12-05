@@ -344,7 +344,8 @@
   </footer>
 
   <script>
-    const ws = new WebSocket(`ws://${location.host}/ws`);
+    const WS_TOKEN = '__JARVIS_WS_TOKEN__';
+    const ws = new WebSocket(`ws://${location.host}/ws?token=${encodeURIComponent(WS_TOKEN)}`);
     const chatLog = document.getElementById('chatLog');
     const cmdInput = document.getElementById('cmdInput');
     const modelSelect = document.getElementById('modelSelect');

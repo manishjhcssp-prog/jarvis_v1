@@ -62,9 +62,10 @@ SILENCE_STOP_SECONDS = float(os.environ.get("JARVIS_SILENCE_STOP", "0.85"))
 MAX_RECORD_SECONDS = 20.0
 MIN_SPEECH_RMS = 0.0025
 
-# Web HUD Server
+# Web HUD Server & Dedicated Chrome Profile
 HUD_HOST = "127.0.0.1"
 HUD_PORT = int(os.environ.get("JARVIS_HUD_PORT", "8766"))
+CHROME_PROFILE_DIR = os.environ.get("JARVIS_CHROME_PROFILE", "Profile 14")
 
 # Persistence
 MEMORY_FILE = DATA_DIR / "memory.json"

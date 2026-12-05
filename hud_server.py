@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 import json
+import secrets
 import threading
 from typing import Any, Callable, Optional
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+from fastapi.responses import HTMLResponse
 import uvicorn
 
 import config
@@ -28,6 +29,7 @@ class HudBridge:
         self.audio_level: float = 0.0
         self.messages: list[dict[str, Any]] = []
         self._msg_seq: int = 0
+        self.auth_token: str = secrets.token_urlsafe(24)
         self._clients: set[WebSocket] = set()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
 
@@ -137,11 +139,19 @@ def create_app(bridge: HudBridge) -> FastAPI:
     app = FastAPI(title="J.A.R.V.I.S. HUD", lifespan=lifespan)
 
     @app.get("/")
-    async def index() -> FileResponse:
-        return FileResponse(config.STATIC_DIR / "index.html")
+    async def index() -> HTMLResponse:
+        html = (config.STATIC_DIR / "index.html").read_text(encoding="utf-8")
+        html = html.replace("__JARVIS_WS_TOKEN__", bridge.auth_token)
+        return HTMLResponse(content=html)
 
     @app.websocket("/ws")
     async def ws_endpoint(websocket: WebSocket) -> None:
+        expected_origin = f"http://{config.HUD_HOST}:{config.HUD_PORT}"
+        origin = websocket.headers.get("origin")
+        token = websocket.query_params.get("token", "")
+        if origin != expected_origin or not secrets.compare_digest(token, bridge.auth_token):
+            await websocket.close(code=1008)
+            return
         await websocket.accept()
         bridge._clients.add(websocket)
         try:
