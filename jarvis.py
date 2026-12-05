@@ -341,10 +341,11 @@ class JarvisApp:
             self.handle_command(line, speak_reply=self.enable_voice)
 
     def run(self, open_hud: bool = False) -> None:
+        hud_url = f"http://{config.HUD_HOST}:{config.HUD_PORT}/?k={self.hud.launch_key}"
         console.print(
             Panel.fit(
                 f"[bold cyan]J.A.R.V.I.S.[/bold cyan] · Antigravity CLI Brain ([green]{self.brain.model}[/green])\n"
-                f"HUD: [underline]http://{config.HUD_HOST}:{config.HUD_PORT}[/underline]  |  "
+                f"HUD: [underline]{hud_url}[/underline]  |  "
                 f"MCP: [cyan]jarvis_pc[/cyan] + [cyan]browsentic[/cyan]",
                 border_style="cyan",
             )
@@ -354,7 +355,7 @@ class JarvisApp:
             start_hud_thread(self.hud)
             time.sleep(0.4)
             if open_hud:
-                system_actions.open_hud_window(f"http://{config.HUD_HOST}:{config.HUD_PORT}")
+                system_actions.open_hud_window(hud_url)
 
         if self.enable_voice:
             vt = threading.Thread(target=self._voice_loop, daemon=True)

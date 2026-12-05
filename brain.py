@@ -663,6 +663,10 @@ class JarvisBrain:
                     "deny": [
                         "command(*)",
                         "write_file(*)",
+                        "execute_url(127.0.0.1)",
+                        "execute_url(localhost)",
+                        "read_url(127.0.0.1)",
+                        "read_url(localhost)",
                         f"read_file({home_rel}/.ssh)",
                         f"read_file({home_rel}/AppData/Local/Google/Chrome/User Data)",
                         "read_file(*.env)",
