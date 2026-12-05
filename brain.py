@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 import json
+import queue
 import re
 import subprocess
 import threading
@@ -56,10 +57,10 @@ class JarvisBrain:
         self._pending_power_action: Optional[str] = None
         self._pending_power_at: float = 0.0
         self._agy_proc: Optional[subprocess.Popen[str]] = None
-        self._agy_lock = threading.Lock()
+        self._agy_lock = threading.RLock()
         self._agy_proc_model: str = ""
         self._agy_proc_effort: str = ""
-        self._persistent_disabled: bool = False
+        self._persistent_disabled: bool = True
         self._load_session()
 
     def _load_session(self) -> None:
@@ -407,7 +408,7 @@ class JarvisBrain:
         if q in {"how are you", "how are you doing", "are you there", "you there"}:
             return BrainReply(text="All systems are nominal, sir. Ready when you are.", source="local")
 
-        if q in {"who are you", "what can you do", "help"}:
+        if q in {"who are you", "what can you do", "what can you do for me", "how can you help", "how can you help me", "help"}:
             return BrainReply(
                 text=(
                     "I am Jarvis, your local Windows and browser assistant. "
@@ -592,6 +593,7 @@ class JarvisBrain:
         on_status: Optional[Callable[[str], None]],
         on_token: Optional[Callable[[str], None]],
         stop_on_result: bool,
+        timeout_seconds: Optional[float] = None,
     ) -> tuple[Optional[str], list[str], Optional[str], float, int, Optional[str], bool]:
         response_chunks: list[str] = []
         final_response: Optional[str] = None
@@ -601,7 +603,35 @@ class JarvisBrain:
         error_msg: Optional[str] = None
         saw_result = False
 
-        for raw_line in stdout:
+        line_q: queue.Queue[Optional[str]] = queue.Queue()
+
+        def _reader() -> None:
+            try:
+                for raw_line in stdout:
+                    line_q.put(raw_line)
+            finally:
+                line_q.put(None)
+
+        if timeout_seconds is not None:
+            threading.Thread(target=_reader, daemon=True).start()
+            deadline = time.monotonic() + timeout_seconds
+            def _iter_lines():
+                while True:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        raise TimeoutError("Antigravity CLI response timed out")
+                    try:
+                        item = line_q.get(timeout=min(1.0, rem))
+                    except queue.Empty:
+                        continue
+                    if item is None:
+                        break
+                    yield item
+            lines_iter = _iter_lines()
+        else:
+            lines_iter = stdout
+
+        for raw_line in lines_iter:
             line = raw_line.strip()
             if not line:
                 continue
@@ -701,7 +731,19 @@ class JarvisBrain:
                 proc.stdin.write(json.dumps(payload) + "\n")
                 proc.stdin.flush()
                 conv_id, response_chunks, final_response, duration, tokens, error_msg, saw_result = (
-                    self._consume_stream_frames(proc.stdout, on_status, on_token, stop_on_result=True)
+                    self._consume_stream_frames(
+                        proc.stdout,
+                        on_status,
+                        on_token,
+                        stop_on_result=True,
+                        timeout_seconds=float(config.AGY_TIMEOUT_SECONDS),
+                    )
+                )
+            except TimeoutError:
+                self.close_persistent_agy()
+                return BrainReply(
+                    text=self._format_cool_error("timed out"),
+                    source="error",
                 )
             except Exception:
                 self._agy_proc = None
@@ -781,9 +823,20 @@ class JarvisBrain:
             return BrainReply(text=f"Failed to launch Antigravity CLI: {exc}", source="error")
 
         assert proc.stdout is not None
-        conv_id, response_chunks, final_response, duration, tokens, error_msg, _ = self._consume_stream_frames(
-            proc.stdout, on_status, on_token, stop_on_result=False
-        )
+        try:
+            conv_id, response_chunks, final_response, duration, tokens, error_msg, _ = self._consume_stream_frames(
+                proc.stdout,
+                on_status,
+                on_token,
+                stop_on_result=False,
+                timeout_seconds=float(config.AGY_TIMEOUT_SECONDS),
+            )
+        except TimeoutError:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            return BrainReply(text=self._format_cool_error("timed out"), source="error")
 
         stderr_tail = ""
         if proc.stderr is not None:
