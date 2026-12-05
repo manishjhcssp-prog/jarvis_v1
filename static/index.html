@@ -355,6 +355,65 @@
     let streamingEl = null;
     let thinkingEl = null;
     let wakeEnabled = true;
+    const seenMessageIds = new Set();
+    let lastSubmitText = '';
+    let lastSubmitAt = 0;
+    let rafId = null;
+
+    // Web Audio API AnalyserNode bridge (for browser audio sources + gesture-safe resume)
+    let audioCtx = null;
+    let analyserNode = null;
+    let analyserData = null;
+    const connectedSources = new WeakMap();
+
+    function ensureAudioAnalyser() {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return null;
+      if (!audioCtx) {
+        audioCtx = new AudioCtx();
+        analyserNode = audioCtx.createAnalyser();
+        analyserNode.fftSize = 128;
+        analyserNode.smoothingTimeConstant = 0.78;
+        analyserData = new Uint8Array(analyserNode.frequencyBinCount);
+      }
+      if (audioCtx.state === 'suspended') {
+        audioCtx.resume().catch(() => {});
+      }
+      return analyserNode;
+    }
+
+    function connectJarvisAudioSource(sourceOrElement) {
+      const analyser = ensureAudioAnalyser();
+      if (!analyser || !audioCtx || !sourceOrElement) return;
+      if (connectedSources.has(sourceOrElement)) return;
+      let node = null;
+      if (sourceOrElement instanceof MediaStream) {
+        node = audioCtx.createMediaStreamSource(sourceOrElement);
+      } else if (typeof HTMLMediaElement !== 'undefined' && sourceOrElement instanceof HTMLMediaElement) {
+        node = audioCtx.createMediaElementSource(sourceOrElement);
+        node.connect(audioCtx.destination);
+      }
+      if (node) {
+        node.connect(analyser);
+        connectedSources.set(sourceOrElement, node);
+      }
+    }
+    window.connectJarvisAudioSource = connectJarvisAudioSource;
+
+    ['click', 'keydown', 'pointerdown'].forEach((evt) => {
+      window.addEventListener(evt, () => {
+        if (audioCtx && audioCtx.state === 'suspended') {
+          audioCtx.resume().catch(() => {});
+        }
+      }, { passive: true });
+    });
+
+    window.addEventListener('beforeunload', () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      if (audioCtx && audioCtx.state !== 'closed') {
+        audioCtx.close().catch(() => {});
+      }
+    });
 
     // ------------------------------------------------------------------
     // J.A.R.V.I.S. 6-State Holographic Arc Reactor Engine (60 FPS Canvas)
@@ -378,6 +437,10 @@
       phase: i * 0.7,
     }));
     const waveBins = new Float32Array(48);
+    const targetFreqBins = new Float32Array(24);
+    const smoothFreqBins = new Float32Array(24);
+    const energyWaves = [];
+    let lastWaveSpawn = 0;
 
     function setOrbState(state) {
       const normalized = String(state || 'idle').trim().toLowerCase();
@@ -423,8 +486,26 @@
       anim.pSpeed = lerp(anim.pSpeed, targetProfile.pSpeed, k);
       anim.glow = lerp(anim.glow, targetProfile.glow, k);
 
+      // Pull live frequency data if a browser audio source is attached to AnalyserNode
+      if (analyserNode && analyserData && audioCtx && audioCtx.state === 'running' && connectedSources.size > 0) {
+        analyserNode.getByteFrequencyData(analyserData);
+        let sum = 0;
+        const step = Math.max(1, Math.floor(analyserData.length / 24));
+        for (let i = 0; i < 24; i++) {
+          const v = (analyserData[Math.min(analyserData.length - 1, i * step)] || 0) / 255;
+          targetFreqBins[i] = v;
+          sum += v;
+        }
+        const avg = sum / 24;
+        if (avg > anim.targetAudio) anim.targetAudio = Math.min(1, avg * 1.4);
+      }
+
       anim.audioLevel = lerp(anim.audioLevel, anim.targetAudio, 0.28);
-      anim.targetAudio *= 0.90;
+      anim.targetAudio *= 0.88;
+      for (let i = 0; i < 24; i++) {
+        smoothFreqBins[i] = lerp(smoothFreqBins[i], targetFreqBins[i], 0.34);
+        targetFreqBins[i] *= 0.88;
+      }
 
       anim.angle1 += dt * anim.speed * 0.65;
       anim.angle2 -= dt * anim.speed * 1.15;
@@ -469,29 +550,38 @@
         ctx.restore();
       }
 
-      // 3. Expanding listening / speaking pulse ripples
-      if (anim.wave > 0.04) {
-        for (let i = 0; i < 2; i++) {
-          const prog = ((t * 0.85 + i * 0.5) % 1);
-          const rr = maxR * (0.34 + prog * 0.62);
-          ctx.strokeStyle = secondary((1 - prog) * (0.28 + anim.audioLevel * 0.45) * anim.wave);
-          ctx.lineWidth = 1.4;
-          ctx.beginPath();
-          ctx.arc(cx, cy, rr, 0, Math.PI * 2);
-          ctx.stroke();
+      // 3. Outward-traveling energy waves driven by real speech/mic amplitude
+      if (anim.wave > 0.04 && anim.audioLevel > 0.06 && now - lastWaveSpawn > 240 - anim.audioLevel * 110) {
+        lastWaveSpawn = now;
+        energyWaves.push({ r: 0.34, alpha: Math.min(0.85, 0.22 + anim.audioLevel * 0.65) });
+        if (energyWaves.length > 6) energyWaves.shift();
+      }
+      for (let i = energyWaves.length - 1; i >= 0; i--) {
+        const w = energyWaves[i];
+        w.r += dt * (0.42 + anim.audioLevel * 0.55);
+        w.alpha *= Math.pow(0.18, dt);
+        if (w.r >= 1.02 || w.alpha < 0.02) {
+          energyWaves.splice(i, 1);
+          continue;
         }
+        ctx.strokeStyle = secondary(w.alpha * anim.wave);
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.arc(cx, cy, maxR * w.r, 0, Math.PI * 2);
+        ctx.stroke();
       }
 
-      // 4. Outer segmented holographic ring
+      // 4. Outer segmented holographic ring (expands/contracts dynamically with speech amplitude)
+      const outerR = maxR * (0.90 + anim.audioLevel * 0.07 * anim.wave);
       ctx.save();
       ctx.translate(cx, cy);
       ctx.rotate(anim.angle1);
-      ctx.strokeStyle = primary(0.45 * errFlash);
-      ctx.lineWidth = 1.6;
+      ctx.strokeStyle = primary((0.45 + anim.audioLevel * 0.35 * anim.wave) * errFlash);
+      ctx.lineWidth = 1.6 + anim.audioLevel * 1.1 * anim.wave;
       for (let i = 0; i < 6; i++) {
         const a0 = (i * Math.PI) / 3 + 0.08;
         ctx.beginPath();
-        ctx.arc(0, 0, maxR * 0.92, a0, a0 + 0.72);
+        ctx.arc(0, 0, outerR, a0, a0 + 0.72);
         ctx.stroke();
       }
       // Precision tick marks
@@ -499,10 +589,10 @@
       ctx.lineWidth = 1;
       for (let i = 0; i < 36; i++) {
         const a = (i * Math.PI * 2) / 36;
-        const inner = maxR * (i % 3 === 0 ? 0.82 : 0.85);
+        const inner = outerR * (i % 3 === 0 ? 0.90 : 0.93);
         ctx.beginPath();
         ctx.moveTo(Math.cos(a) * inner, Math.sin(a) * inner);
-        ctx.lineTo(Math.cos(a) * (maxR * 0.88), Math.sin(a) * (maxR * 0.88));
+        ctx.lineTo(Math.cos(a) * (outerR * 0.97), Math.sin(a) * (outerR * 0.97));
         ctx.stroke();
       }
       ctx.restore();
@@ -516,44 +606,49 @@
         ctx.strokeStyle = i % 2 === 0 ? primary(0.8 * errFlash) : secondary(0.75 * errFlash);
         ctx.lineWidth = 2.6;
         ctx.beginPath();
-        ctx.arc(0, 0, maxR * 0.72, a0, a0 + 1.05);
+        ctx.arc(0, 0, maxR * (0.72 + anim.audioLevel * 0.04 * anim.wave), a0, a0 + 1.05);
         ctx.stroke();
       }
       ctx.restore();
 
-      // 6. Inner reactor coils (12 radial fins)
+      // 6. Inner reactor coils (12 radial fins expanding with real audio amplitude)
       ctx.save();
       ctx.translate(cx, cy);
       ctx.rotate(anim.angle3);
       for (let i = 0; i < 12; i++) {
         const a = (i * Math.PI * 2) / 12;
+        const binVal = smoothFreqBins[(i * 2) % 24] || 0;
         const activeFin = currentOrbState === 'thinking' || currentOrbState === 'executing'
           ? 0.45 + 0.55 * Math.sin(t * 6 + i * 0.8)
-          : 0.45;
-        ctx.strokeStyle = (i % 2 === 0 ? primary : secondary)(activeFin * errFlash);
+          : 0.42 + binVal * 0.55 * anim.wave;
+        const finOuter = maxR * (0.55 + (anim.audioLevel * 0.05 + binVal * 0.06) * anim.wave);
+        ctx.strokeStyle = (i % 2 === 0 ? primary : secondary)(Math.min(1, activeFin) * errFlash);
         ctx.lineWidth = 2.2;
         ctx.beginPath();
         ctx.moveTo(Math.cos(a) * (maxR * 0.41), Math.sin(a) * (maxR * 0.41));
-        ctx.lineTo(Math.cos(a) * (maxR * 0.56), Math.sin(a) * (maxR * 0.56));
+        ctx.lineTo(Math.cos(a) * finOuter, Math.sin(a) * finOuter);
         ctx.stroke();
       }
       ctx.restore();
 
-      // 7. Circular audio-reactive waveform (LISTENING & SPEAKING)
-      if (anim.wave > 0.03) {
+      // 7. Circular audio-reactive waveform driven strictly by real frequency bins (zero random data)
+      if (anim.wave > 0.02) {
         const baseWaveR = maxR * 0.60;
-        const ampScale = (0.04 + anim.audioLevel * 0.24) * maxR * anim.wave;
+        const maxBarH = maxR * 0.24 * anim.wave;
         for (let i = 0; i < waveBins.length; i++) {
-          const a = (i / waveBins.length) * Math.PI * 2 + t * 0.7;
-          const harmonic = Math.abs(Math.sin(t * 7.5 + i * 0.55) * 0.6 + Math.cos(t * 4.2 - i * 0.35) * 0.4);
-          const targetH = ampScale * (0.25 + harmonic * (0.35 + anim.audioLevel * 1.4));
-          waveBins[i] = lerp(waveBins[i], targetH, 0.32);
-          ctx.strokeStyle = secondary(0.72 * anim.wave);
-          ctx.lineWidth = 2.0;
-          ctx.beginPath();
-          ctx.moveTo(cx + Math.cos(a) * baseWaveR, cy + Math.sin(a) * baseWaveR);
-          ctx.lineTo(cx + Math.cos(a) * (baseWaveR + waveBins[i]), cy + Math.sin(a) * (baseWaveR + waveBins[i]));
-          ctx.stroke();
+          const a = (i / waveBins.length) * Math.PI * 2 - Math.PI / 2;
+          const binIdx = i < 24 ? i : 47 - i;
+          const realEnergy = smoothFreqBins[binIdx] || 0;
+          const targetH = realEnergy * maxBarH;
+          waveBins[i] = lerp(waveBins[i], targetH, 0.36);
+          if (waveBins[i] > 0.5) {
+            ctx.strokeStyle = secondary(Math.min(0.92, (0.28 + realEnergy * 0.68) * anim.wave));
+            ctx.lineWidth = 2.2;
+            ctx.beginPath();
+            ctx.moveTo(cx + Math.cos(a) * baseWaveR, cy + Math.sin(a) * baseWaveR);
+            ctx.lineTo(cx + Math.cos(a) * (baseWaveR + waveBins[i]), cy + Math.sin(a) * (baseWaveR + waveBins[i]));
+            ctx.stroke();
+          }
         }
       }
 
@@ -601,9 +696,9 @@
         ctx.fillText('!', cx, cy + 1);
       }
 
-      requestAnimationFrame(renderArcReactor);
+      rafId = requestAnimationFrame(renderArcReactor);
     }
-    requestAnimationFrame(renderArcReactor);
+    rafId = requestAnimationFrame(renderArcReactor);
 
     function showThinking(label = 'Thinking...') {
       if (streamingEl) return;
@@ -671,7 +766,12 @@
     function submitInput() {
       const text = cmdInput.value.trim();
       if (!text) return;
+      const nowMs = Date.now();
+      if (text === lastSubmitText && nowMs - lastSubmitAt < 1200) return;
+      lastSubmitText = text;
+      lastSubmitAt = nowMs;
       cmdInput.value = '';
+      ensureAudioAnalyser();
       sendAction('command', { text });
     }
 
@@ -703,8 +803,13 @@
         });
 
         chatLog.innerHTML = '';
-        (msg.messages || []).forEach((m) => addMsg(m.role, m.text, m.meta));
-        if (msg.state === 'THINKING') showThinking(msg.detail || 'Thinking...');
+        seenMessageIds.clear();
+        streamingEl = null;
+        (msg.messages || []).forEach((m) => {
+          if (m.id != null) seenMessageIds.add(m.id);
+          addMsg(m.role, m.text, m.meta);
+        });
+        if (msg.state === 'THINKING' || msg.state === 'EXECUTING') showThinking(msg.detail || 'Thinking...');
         updateStats(msg.stats);
       } else if (msg.type === 'state') {
         setOrbState(msg.state);
@@ -716,6 +821,11 @@
         }
       } else if (msg.type === 'level') {
         anim.targetAudio = Math.min(1, Math.max(0, Number(msg.level) || 0));
+      } else if (msg.type === 'spectrum') {
+        const bands = Array.isArray(msg.bands) ? msg.bands : [];
+        for (let i = 0; i < 24; i++) {
+          targetFreqBins[i] = Math.min(1, Math.max(0, Number(bands[i]) || 0));
+        }
       } else if (msg.type === 'token') {
         hideThinking();
         if (!streamingEl) streamingEl = addMsg('jarvis', '');
@@ -723,6 +833,10 @@
         chatLog.scrollTop = chatLog.scrollHeight;
       } else if (msg.type === 'message') {
         hideThinking();
+        if (msg.id != null) {
+          if (seenMessageIds.has(msg.id)) return;
+          seenMessageIds.add(msg.id);
+        }
         if (msg.role === 'jarvis' && streamingEl) {
           streamingEl.textContent = msg.text;
           if (msg.meta) {

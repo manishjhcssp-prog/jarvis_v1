@@ -33,6 +33,8 @@ class JarvisApp:
         self.trigger_mic_event = threading.Event()
         self.pause_wake_event = threading.Event()
         self._cmd_lock = threading.Lock()
+        self._last_cmd_text: str = ""
+        self._last_cmd_at: float = 0.0
 
         self.brain = JarvisBrain()
         self.voice_out = audio.VoiceOutput(voice=self.brain.voice)
@@ -116,6 +118,13 @@ class JarvisApp:
         if not clean:
             return ""
 
+        # Deduplicate accidental double-submissions within 1.5s
+        now_m = time.monotonic()
+        if clean == self._last_cmd_text and (now_m - self._last_cmd_at) < 1.5:
+            return ""
+        self._last_cmd_text = clean
+        self._last_cmd_at = now_m
+
         # Instant interrupt commands
         if clean.lower().rstrip("!.?") in {"stop", "quiet", "shut up", "stop speaking", "silence"}:
             self.voice_out.stop()
@@ -165,6 +174,7 @@ class JarvisApp:
                     speech_stream = self.voice_out.start_stream(
                         on_level=self.hud.set_level,
                         on_start=on_audio_start,
+                        on_spectrum=self.hud.set_spectrum,
                     )
 
                 def on_token(delta: str) -> None:

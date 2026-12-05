@@ -27,6 +27,7 @@ class HudBridge:
         self.voice: str = config.DEFAULT_VOICE
         self.audio_level: float = 0.0
         self.messages: list[dict[str, Any]] = []
+        self._msg_seq: int = 0
         self._clients: set[WebSocket] = set()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
 
@@ -69,8 +70,12 @@ class HudBridge:
         self.audio_level = level
         self._emit({"type": "level", "level": round(level, 3)})
 
+    def set_spectrum(self, bands: list[float]) -> None:
+        self._emit({"type": "spectrum", "bands": bands})
+
     def add_message(self, role: str, text: str, meta: str = "") -> None:
-        entry = {"role": role, "text": text, "meta": meta}
+        self._msg_seq += 1
+        entry = {"id": self._msg_seq, "role": role, "text": text, "meta": meta}
         self.messages.append(entry)
         if len(self.messages) > 60:
             self.messages = self.messages[-60:]

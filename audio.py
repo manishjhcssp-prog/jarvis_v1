@@ -227,6 +227,7 @@ class VoiceOutput:
         self,
         text: str,
         on_level: Optional[Callable[[float], None]] = None,
+        on_spectrum: Optional[Callable[[list[float]], None]] = None,
     ) -> None:
         """Speak text aloud cleanly; can be interrupted via stop()."""
         spoken = clean_text_for_speech(text)
@@ -240,23 +241,43 @@ class VoiceOutput:
                 if self.voice != "piper":
                     self.ensure_loaded()
                 if self.voice != "piper" and self._kokoro is not None:
-                    self._speak_kokoro(spoken, on_level=on_level)
+                    self._speak_kokoro(spoken, on_level=on_level, on_spectrum=on_spectrum)
                 elif self._piper is not None:
-                    self._speak_piper(spoken, on_level=on_level)
+                    self._speak_piper(spoken, on_level=on_level, on_spectrum=on_spectrum)
                 else:
                     self._speak_pyttsx3(spoken)
             finally:
                 self._is_speaking = False
                 if on_level:
                     on_level(0.0)
+                if on_spectrum:
+                    on_spectrum([0.0] * 24)
 
     def start_stream(
         self,
         on_level: Optional[Callable[[float], None]] = None,
         on_start: Optional[Callable[[], None]] = None,
+        on_spectrum: Optional[Callable[[list[float]], None]] = None,
     ) -> "SpeechStream":
         """Start a streaming TTS session that speaks sentences as LLM tokens arrive."""
-        return SpeechStream(self, on_level=on_level, on_start=on_start)
+        return SpeechStream(self, on_level=on_level, on_start=on_start, on_spectrum=on_spectrum)
+
+    @staticmethod
+    def _compute_spectrum(block: np.ndarray, sample_rate: int, num_bins: int = 24) -> list[float]:
+        """Extract real voice-frequency magnitudes (85 Hz - 6 kHz) from a PCM audio block."""
+        n = len(block)
+        if n < 32:
+            return [0.0] * num_bins
+        win = np.hanning(n).astype(np.float32)
+        mag = np.abs(np.fft.rfft(block * win)) / max(1.0, n * 0.5)
+        freqs = np.fft.rfftfreq(n, d=1.0 / sample_rate)
+        edges = np.geomspace(85.0, min(6000.0, sample_rate * 0.48), num_bins + 1)
+        bands: list[float] = []
+        for i in range(num_bins):
+            mask = (freqs >= edges[i]) & (freqs < edges[i + 1])
+            val = float(np.mean(mag[mask])) if np.any(mask) else 0.0
+            bands.append(round(min(1.0, val * 14.0), 3))
+        return bands
 
     def _play_float_audio(
         self,
@@ -264,6 +285,7 @@ class VoiceOutput:
         audio: np.ndarray,
         sample_rate: int,
         on_level: Optional[Callable[[float], None]],
+        on_spectrum: Optional[Callable[[list[float]], None]] = None,
     ) -> None:
         block_size = int(sample_rate * 0.04)  # 40 ms streaming blocks for fast interrupt
         idx = 0
@@ -272,10 +294,17 @@ class VoiceOutput:
             if on_level:
                 rms = float(np.sqrt(np.mean(block * block))) if len(block) else 0.0
                 on_level(min(1.0, rms * 6.0))
+            if on_spectrum:
+                on_spectrum(self._compute_spectrum(block, sample_rate))
             stream.write(block.reshape(-1, 1))
             idx += block_size
 
-    def _speak_kokoro(self, text: str, on_level: Optional[Callable[[float], None]] = None) -> None:
+    def _speak_kokoro(
+        self,
+        text: str,
+        on_level: Optional[Callable[[float], None]] = None,
+        on_spectrum: Optional[Callable[[list[float]], None]] = None,
+    ) -> None:
         assert self._kokoro is not None
         sample_rate = 24000
         chunk_q: queue.Queue[Optional[np.ndarray]] = queue.Queue(maxsize=4)
@@ -322,9 +351,14 @@ class VoiceOutput:
                     continue
                 if arr is None:
                     break
-                self._play_float_audio(stream, arr, sample_rate, on_level)
+                self._play_float_audio(stream, arr, sample_rate, on_level, on_spectrum=on_spectrum)
 
-    def _speak_piper(self, text: str, on_level: Optional[Callable[[float], None]] = None) -> None:
+    def _speak_piper(
+        self,
+        text: str,
+        on_level: Optional[Callable[[float], None]] = None,
+        on_spectrum: Optional[Callable[[list[float]], None]] = None,
+    ) -> None:
         stream: Optional[sd.OutputStream] = None
         try:
             for chunk in self._piper.synthesize(text, syn_config=self._syn_config):
@@ -336,7 +370,7 @@ class VoiceOutput:
                 if stream is None:
                     stream = sd.OutputStream(samplerate=chunk.sample_rate, channels=1, dtype="float32")
                     stream.start()
-                self._play_float_audio(stream, pcm, chunk.sample_rate, on_level)
+                self._play_float_audio(stream, pcm, chunk.sample_rate, on_level, on_spectrum=on_spectrum)
         finally:
             if stream is not None:
                 try:
@@ -368,10 +402,12 @@ class SpeechStream:
         voice_out: VoiceOutput,
         on_level: Optional[Callable[[float], None]] = None,
         on_start: Optional[Callable[[], None]] = None,
+        on_spectrum: Optional[Callable[[list[float]], None]] = None,
     ) -> None:
         self._vo = voice_out
         self._on_level = on_level
         self._on_start = on_start
+        self._on_spectrum = on_spectrum
         self._buf = ""
         self._in_code_block = False
         self._fed_any = False
@@ -542,7 +578,7 @@ class SpeechStream:
                     self._started_audio = True
                     if self._on_start:
                         self._on_start()
-                self._vo._play_float_audio(stream, arr, sr, self._on_level)
+                self._vo._play_float_audio(stream, arr, sr, self._on_level, on_spectrum=self._on_spectrum)
         finally:
             if stream is not None:
                 try:
@@ -567,6 +603,8 @@ class SpeechStream:
             self._vo._is_speaking = False
             if self._on_level:
                 self._on_level(0.0)
+            if self._on_spectrum:
+                self._on_spectrum([0.0] * 24)
             self._vo._speaking_lock.release()
 
 
