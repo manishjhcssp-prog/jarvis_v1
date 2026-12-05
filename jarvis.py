@@ -77,6 +77,7 @@ class JarvisApp:
         self.hud.on_change_model = self._set_model
         self.hud.on_change_voice = self._set_voice
         self.hud.on_reset_session = self._reset_session
+        self.hud.on_check_connection = self.brain.check_cli_connection
 
     def _trigger_mic(self) -> None:
         self.voice_out.stop()

@@ -123,6 +123,39 @@ class JarvisBrain:
         self.close_persistent_agy()
         self._save_session()
 
+    def check_cli_connection(self) -> dict[str, object]:
+        """Verify agy.exe CLI availability and persistent worker status with zero tokens."""
+        t0 = time.perf_counter()
+        persistent_alive = self._agy_proc is not None and self._agy_proc.poll() is None
+        try:
+            proc = subprocess.run(
+                [config.AGY_BIN, "--version"],
+                capture_output=True,
+                text=True,
+                timeout=6,
+            )
+            latency_ms = round((time.perf_counter() - t0) * 1000)
+            version = (proc.stdout or proc.stderr or "").strip().splitlines()[0] if (proc.stdout or proc.stderr) else "agy"
+            ok = proc.returncode == 0
+            worker_state = "warm" if persistent_alive else "standby"
+            detail = (
+                f"Frontend ↔ Backend ↔ CLI OK ({version} · {worker_state} · {latency_ms}ms)"
+                if ok
+                else f"CLI returned code {proc.returncode}"
+            )
+            return {
+                "ok": ok,
+                "cli_version": version,
+                "persistent_alive": persistent_alive,
+                "model": self.model,
+                "latency_ms": latency_ms,
+                "detail": detail,
+            }
+        except FileNotFoundError:
+            return {"ok": False, "detail": f"agy.exe not found at {config.AGY_BIN}"}
+        except Exception as exc:
+            return {"ok": False, "detail": f"CLI check failed: {exc}"}
+
     def close_persistent_agy(self) -> None:
         """Terminate the persistent agy.exe subprocess if running."""
         with self._agy_lock:

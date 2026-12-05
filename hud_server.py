@@ -38,6 +38,7 @@ class HudBridge:
         self.on_change_model: Optional[Callable[[str], None]] = None
         self.on_change_voice: Optional[Callable[[str], None]] = None
         self.on_reset_session: Optional[Callable[[], None]] = None
+        self.on_check_connection: Optional[Callable[[], dict[str, Any]]] = None
 
     def attach_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
@@ -160,6 +161,11 @@ def create_app(bridge: HudBridge) -> FastAPI:
                     threading.Thread(target=bridge.on_change_voice, args=(str(data["voice"]),), daemon=True).start()
                 elif action == "reset" and bridge.on_reset_session:
                     bridge.on_reset_session()
+                elif action == "check_connection" and bridge.on_check_connection:
+                    def _run_check() -> None:
+                        res = bridge.on_check_connection()  # type: ignore[misc]
+                        bridge._emit({"type": "connection_status", **res})
+                    threading.Thread(target=_run_check, daemon=True).start()
         except WebSocketDisconnect:
             pass
         except Exception:

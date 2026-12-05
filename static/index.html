@@ -206,13 +206,30 @@
       margin-top: 6px;
     }
 
-    .quick-grid {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 8px;
+    .conn-box {
       width: 100%;
       margin-top: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
     }
+    .conn-btn {
+      width: 100%;
+      padding: 10px 14px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      border-color: rgba(56, 189, 248, 0.45);
+      background: rgba(14, 165, 233, 0.12);
+      color: var(--cyan-bright);
+    }
+    .conn-status {
+      font-size: 11px;
+      text-align: center;
+      color: var(--muted);
+      min-height: 16px;
+    }
+    .conn-status.ok { color: #34d399; }
+    .conn-status.err { color: #f87171; }
 
     .chat-panel {
       background: var(--panel);
@@ -349,11 +366,9 @@
       </div>
       <div class="status-detail" id="stateDetail">Connecting to Jarvis core...</div>
 
-      <div class="quick-grid">
-        <button onclick="sendQuick('System status')">System Status</button>
-        <button onclick="sendQuick('What is on my current Chrome tab?')">Inspect Chrome</button>
-        <button onclick="sendQuick('Mute volume')">Toggle Mute</button>
-        <button onclick="sendAction('stop_speaking')">Silence Jarvis</button>
+      <div class="conn-box">
+        <button class="conn-btn" id="connCheckBtn" onclick="checkCliConnection()">Check CLI Connection</button>
+        <div class="conn-status" id="connStatus"></div>
       </div>
     </section>
 
@@ -429,6 +444,18 @@
 
     function sendQuick(text) {
       sendAction('command', { text });
+    }
+
+    function checkCliConnection() {
+      const el = document.getElementById('connStatus');
+      if (ws.readyState !== 1) {
+        el.className = 'conn-status err';
+        el.textContent = 'Frontend ↔ Backend WebSocket disconnected';
+        return;
+      }
+      el.className = 'conn-status';
+      el.textContent = 'Checking Frontend ↔ CLI link...';
+      sendAction('check_connection');
     }
 
     function submitInput() {
@@ -509,6 +536,10 @@
         wakeToggle.classList.toggle('active', wakeEnabled);
         if (msg.model) modelSelect.value = msg.model;
         if (msg.voice) voiceSelect.value = msg.voice;
+      } else if (msg.type === 'connection_status') {
+        const el = document.getElementById('connStatus');
+        el.className = 'conn-status ' + (msg.ok ? 'ok' : 'err');
+        el.textContent = msg.detail || (msg.ok ? 'Connected' : 'Disconnected');
       }
     };
 
