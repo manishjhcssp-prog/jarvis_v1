@@ -124,80 +124,42 @@
 
     .orb-wrap {
       position: relative;
-      width: 210px;
-      height: 210px;
+      width: 240px;
+      height: 240px;
       display: grid;
       place-items: center;
-      margin: 12px 0;
+      margin: 8px 0;
       cursor: pointer;
+      background: transparent;
+      user-select: none;
     }
-    .ring {
-      position: absolute;
-      border-radius: 50%;
-      border: 1.5px solid rgba(56, 189, 248, 0.4);
-      pointer-events: none;
+    #arcReactorCanvas {
+      width: 100%;
+      height: 100%;
+      display: block;
+      background: transparent;
+      filter: drop-shadow(0 0 18px rgba(34, 199, 255, 0.35));
+      transition: filter 0.35s ease;
     }
-    .ring.r1 { width: 204px; height: 204px; border-style: dashed; animation: spin 20s linear infinite; }
-    .ring.r2 { width: 168px; height: 168px; border-color: rgba(125, 211, 252, 0.55); border-top-color: transparent; border-bottom-color: transparent; animation: spinRev 9s linear infinite; }
-    .ring.r3 { width: 132px; height: 132px; border-color: rgba(56, 189, 248, 0.25); }
-
-    .core {
-      width: 96px;
-      height: 96px;
-      border-radius: 50%;
-      background: radial-gradient(circle, #e0f2fe 0%, #38bdf8 48%, #0369a1 100%);
-      box-shadow: 0 0 36px rgba(56, 189, 248, 0.7), inset 0 0 18px rgba(255, 255, 255, 0.7);
-      transition: transform 0.08s ease, background 0.3s ease, box-shadow 0.3s ease;
+    body[data-state="EXECUTING"] #arcReactorCanvas {
+      filter: drop-shadow(0 0 22px rgba(255, 157, 50, 0.45));
     }
-
-    body[data-state="LISTENING"] .core {
-      background: radial-gradient(circle, #ecfdf5 0%, #34d399 55%, #047857 100%);
-      box-shadow: 0 0 46px rgba(52, 211, 153, 0.85);
+    body[data-state="ERROR"] #arcReactorCanvas {
+      filter: drop-shadow(0 0 24px rgba(255, 48, 48, 0.55));
     }
-    body[data-state="THINKING"] .core {
-      background: radial-gradient(circle, #fef3c7 0%, #f59e0b 55%, #b45309 100%);
-      box-shadow: 0 0 46px rgba(245, 158, 11, 0.9), 0 0 80px rgba(245, 158, 11, 0.35);
-      animation: pulse 0.95s ease-in-out infinite;
-    }
-    body[data-state="THINKING"] .ring.r1 {
-      border-color: rgba(251, 191, 36, 0.75);
-      animation: spin 3.2s linear infinite;
-    }
-    body[data-state="THINKING"] .ring.r2 {
-      border-color: rgba(245, 158, 11, 0.85);
-      border-top-color: transparent;
-      border-bottom-color: transparent;
-      animation: spinRev 1.8s linear infinite;
-    }
-    body[data-state="THINKING"] .ring.r3 {
-      border-color: rgba(251, 191, 36, 0.55);
-      animation: ripple 1.5s ease-out infinite;
-    }
-    body[data-state="THINKING"] .status-label {
-      color: #fbbf24;
-      animation: pulseText 1.2s ease-in-out infinite;
-    }
-    body[data-state="SPEAKING"] .core {
-      background: radial-gradient(circle, #f3e8ff 0%, #a78bfa 55%, #5b21b6 100%);
-      box-shadow: 0 0 48px rgba(167, 139, 250, 0.85);
-    }
-
-    @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
-    @keyframes spinRev { from { transform: rotate(360deg); } to { transform: rotate(0deg); } }
-    @keyframes pulse { 0%, 100% { transform: scale(0.94); } 50% { transform: scale(1.1); } }
-    @keyframes ripple {
-      0% { transform: scale(0.92); opacity: 0.9; }
-      100% { transform: scale(1.42); opacity: 0; }
-    }
-    @keyframes pulseText { 0%, 100% { opacity: 0.7; } 50% { opacity: 1; } }
-
     .status-label {
       font-size: 13px;
       letter-spacing: 0.2em;
       font-weight: 700;
-      color: var(--cyan-bright);
+      color: #22C7FF;
       text-transform: uppercase;
+      transition: color 0.3s ease;
     }
+    body[data-state="LISTENING"] .status-label { color: #C8F4FF; }
+    body[data-state="THINKING"] .status-label { color: #22C7FF; }
+    body[data-state="SPEAKING"] .status-label { color: #C8F4FF; }
+    body[data-state="EXECUTING"] .status-label { color: #FF9D32; }
+    body[data-state="ERROR"] .status-label { color: #FF3030; }
     .status-detail {
       font-size: 12px;
       color: var(--muted);
@@ -359,10 +321,7 @@
     <section class="core-panel">
       <div class="status-label" id="stateLabel">IDLE</div>
       <div class="orb-wrap" id="orbTrigger" title="Click to Speak (Push-to-Talk)">
-        <div class="ring r1"></div>
-        <div class="ring r2"></div>
-        <div class="ring r3"></div>
-        <div class="core" id="coreOrb"></div>
+        <canvas id="arcReactorCanvas" aria-label="J.A.R.V.I.S. Arc Reactor"></canvas>
       </div>
       <div class="status-detail" id="stateDetail">Connecting to Jarvis core...</div>
 
@@ -390,10 +349,261 @@
     const modelSelect = document.getElementById('modelSelect');
     const voiceSelect = document.getElementById('voiceSelect');
     const wakeToggle = document.getElementById('wakeToggle');
-    const coreOrb = document.getElementById('coreOrb');
+    const orbTrigger = document.getElementById('orbTrigger');
+    const reactorCanvas = document.getElementById('arcReactorCanvas');
+    const ctx = reactorCanvas.getContext('2d');
     let streamingEl = null;
     let thinkingEl = null;
     let wakeEnabled = true;
+
+    // ------------------------------------------------------------------
+    // J.A.R.V.I.S. 6-State Holographic Arc Reactor Engine (60 FPS Canvas)
+    // ------------------------------------------------------------------
+    const ORB_PROFILES = {
+      idle:      { r: 34,  g: 199, b: 255, secR: 8,   secG: 121, secB: 255, speed: 0.55, coreScale: 1.00, wave: 0.00, scan: 0.00, pSpeed: 0.45, glow: 0.72 },
+      listening: { r: 34,  g: 199, b: 255, secR: 200, secG: 244, secB: 255, speed: 1.35, coreScale: 1.12, wave: 0.75, scan: 0.00, pSpeed: 0.90, glow: 0.95 },
+      thinking:  { r: 34,  g: 199, b: 255, secR: 200, secG: 244, secB: 255, speed: 2.80, coreScale: 1.16, wave: 0.15, scan: 0.65, pSpeed: 1.95, glow: 1.05 },
+      speaking:  { r: 34,  g: 199, b: 255, secR: 200, secG: 244, secB: 255, speed: 1.65, coreScale: 1.14, wave: 1.00, scan: 0.10, pSpeed: 1.25, glow: 1.05 },
+      executing: { r: 255, g: 157, b: 50,  secR: 34,  secG: 199, secB: 255, speed: 3.60, coreScale: 1.10, wave: 0.25, scan: 1.00, pSpeed: 2.50, glow: 1.10 },
+      error:     { r: 255, g: 48,  b: 48,  secR: 255, secG: 120, secB: 120, speed: 1.10, coreScale: 1.04, wave: 0.00, scan: 0.35, pSpeed: 0.80, glow: 1.15 },
+    };
+
+    let currentOrbState = 'idle';
+    let targetProfile = { ...ORB_PROFILES.idle };
+    const anim = { ...ORB_PROFILES.idle, angle1: 0, angle2: 0, angle3: 0, scanAngle: 0, audioLevel: 0, targetAudio: 0 };
+    const particles = Array.from({ length: 26 }, (_, i) => ({
+      angle: (Math.PI * 2 * i) / 26,
+      radius: 0.28 + (i % 5) * 0.13,
+      size: 1.2 + (i % 3) * 0.6,
+      phase: i * 0.7,
+    }));
+    const waveBins = new Float32Array(48);
+
+    function setOrbState(state) {
+      const normalized = String(state || 'idle').trim().toLowerCase();
+      const key = ORB_PROFILES[normalized] ? normalized : 'idle';
+      currentOrbState = key;
+      targetProfile = ORB_PROFILES[key];
+      document.body.dataset.state = key.toUpperCase();
+      document.getElementById('stateLabel').textContent = key.toUpperCase();
+    }
+    window.setOrbState = setOrbState;
+
+    function resizeReactorCanvas() {
+      const rect = orbTrigger.getBoundingClientRect();
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const size = Math.max(180, Math.round(Math.min(rect.width || 240, rect.height || 240)));
+      reactorCanvas.width = size * dpr;
+      reactorCanvas.height = size * dpr;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+    window.addEventListener('resize', resizeReactorCanvas);
+    resizeReactorCanvas();
+
+    function lerp(a, b, t) { return a + (b - a) * t; }
+    function rgba(r, g, b, a) { return `rgba(${Math.round(r)}, ${Math.round(g)}, ${Math.round(b)}, ${a.toFixed(3)})`; }
+
+    let lastTs = performance.now();
+    function renderArcReactor(now) {
+      const dt = Math.min(0.05, (now - lastTs) / 1000);
+      lastTs = now;
+      const t = now * 0.001;
+      const k = 1 - Math.exp(-dt * 7.5);
+
+      anim.r = lerp(anim.r, targetProfile.r, k);
+      anim.g = lerp(anim.g, targetProfile.g, k);
+      anim.b = lerp(anim.b, targetProfile.b, k);
+      anim.secR = lerp(anim.secR, targetProfile.secR, k);
+      anim.secG = lerp(anim.secG, targetProfile.secG, k);
+      anim.secB = lerp(anim.secB, targetProfile.secB, k);
+      anim.speed = lerp(anim.speed, targetProfile.speed, k);
+      anim.coreScale = lerp(anim.coreScale, targetProfile.coreScale, k);
+      anim.wave = lerp(anim.wave, targetProfile.wave, k);
+      anim.scan = lerp(anim.scan, targetProfile.scan, k);
+      anim.pSpeed = lerp(anim.pSpeed, targetProfile.pSpeed, k);
+      anim.glow = lerp(anim.glow, targetProfile.glow, k);
+
+      anim.audioLevel = lerp(anim.audioLevel, anim.targetAudio, 0.28);
+      anim.targetAudio *= 0.90;
+
+      anim.angle1 += dt * anim.speed * 0.65;
+      anim.angle2 -= dt * anim.speed * 1.15;
+      anim.angle3 += dt * anim.speed * 1.85;
+      anim.scanAngle += dt * (anim.scan > 0.5 ? 3.4 : 1.6);
+
+      const size = reactorCanvas.clientWidth || 240;
+      const cx = size / 2;
+      const cy = size / 2;
+      const maxR = size * 0.46;
+      ctx.clearRect(0, 0, size, size);
+
+      const primary = (a) => rgba(anim.r, anim.g, anim.b, a);
+      const secondary = (a) => rgba(anim.secR, anim.secG, anim.secB, a);
+      const errFlash = currentOrbState === 'error' ? (0.55 + 0.45 * Math.sin(t * 9.0)) : 1.0;
+
+      // 1. Ambient holographic bloom
+      const breath = 1 + 0.045 * Math.sin(t * 2.4) + anim.audioLevel * 0.16;
+      const bloomGrad = ctx.createRadialGradient(cx, cy, maxR * 0.05, cx, cy, maxR * 1.04);
+      bloomGrad.addColorStop(0, rgba(200, 244, 255, 0.35 * anim.glow * errFlash));
+      bloomGrad.addColorStop(0.42, primary(0.24 * anim.glow * errFlash));
+      bloomGrad.addColorStop(1, primary(0));
+      ctx.fillStyle = bloomGrad;
+      ctx.beginPath();
+      ctx.arc(cx, cy, maxR * 1.04, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 2. Radar / Computational scanning sweep (THINKING, EXECUTING, ERROR)
+      if (anim.scan > 0.03) {
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.rotate(anim.scanAngle);
+        const sweep = ctx.createConicGradient(0, 0, 0);
+        sweep.addColorStop(0, primary(0.32 * anim.scan * errFlash));
+        sweep.addColorStop(0.18, secondary(0.08 * anim.scan));
+        sweep.addColorStop(0.24, primary(0));
+        sweep.addColorStop(1, primary(0));
+        ctx.fillStyle = sweep;
+        ctx.beginPath();
+        ctx.arc(0, 0, maxR * 0.92, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+
+      // 3. Expanding listening / speaking pulse ripples
+      if (anim.wave > 0.04) {
+        for (let i = 0; i < 2; i++) {
+          const prog = ((t * 0.85 + i * 0.5) % 1);
+          const rr = maxR * (0.34 + prog * 0.62);
+          ctx.strokeStyle = secondary((1 - prog) * (0.28 + anim.audioLevel * 0.45) * anim.wave);
+          ctx.lineWidth = 1.4;
+          ctx.beginPath();
+          ctx.arc(cx, cy, rr, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+      }
+
+      // 4. Outer segmented holographic ring
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.rotate(anim.angle1);
+      ctx.strokeStyle = primary(0.45 * errFlash);
+      ctx.lineWidth = 1.6;
+      for (let i = 0; i < 6; i++) {
+        const a0 = (i * Math.PI) / 3 + 0.08;
+        ctx.beginPath();
+        ctx.arc(0, 0, maxR * 0.92, a0, a0 + 0.72);
+        ctx.stroke();
+      }
+      // Precision tick marks
+      ctx.strokeStyle = secondary(0.35 * errFlash);
+      ctx.lineWidth = 1;
+      for (let i = 0; i < 36; i++) {
+        const a = (i * Math.PI * 2) / 36;
+        const inner = maxR * (i % 3 === 0 ? 0.82 : 0.85);
+        ctx.beginPath();
+        ctx.moveTo(Math.cos(a) * inner, Math.sin(a) * inner);
+        ctx.lineTo(Math.cos(a) * (maxR * 0.88), Math.sin(a) * (maxR * 0.88));
+        ctx.stroke();
+      }
+      ctx.restore();
+
+      // 5. Counter-rotating mid energy ring (dual-color in EXECUTING)
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.rotate(anim.angle2);
+      for (let i = 0; i < 4; i++) {
+        const a0 = (i * Math.PI) / 2 + 0.14;
+        ctx.strokeStyle = i % 2 === 0 ? primary(0.8 * errFlash) : secondary(0.75 * errFlash);
+        ctx.lineWidth = 2.6;
+        ctx.beginPath();
+        ctx.arc(0, 0, maxR * 0.72, a0, a0 + 1.05);
+        ctx.stroke();
+      }
+      ctx.restore();
+
+      // 6. Inner reactor coils (12 radial fins)
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.rotate(anim.angle3);
+      for (let i = 0; i < 12; i++) {
+        const a = (i * Math.PI * 2) / 12;
+        const activeFin = currentOrbState === 'thinking' || currentOrbState === 'executing'
+          ? 0.45 + 0.55 * Math.sin(t * 6 + i * 0.8)
+          : 0.45;
+        ctx.strokeStyle = (i % 2 === 0 ? primary : secondary)(activeFin * errFlash);
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.moveTo(Math.cos(a) * (maxR * 0.41), Math.sin(a) * (maxR * 0.41));
+        ctx.lineTo(Math.cos(a) * (maxR * 0.56), Math.sin(a) * (maxR * 0.56));
+        ctx.stroke();
+      }
+      ctx.restore();
+
+      // 7. Circular audio-reactive waveform (LISTENING & SPEAKING)
+      if (anim.wave > 0.03) {
+        const baseWaveR = maxR * 0.60;
+        const ampScale = (0.04 + anim.audioLevel * 0.24) * maxR * anim.wave;
+        for (let i = 0; i < waveBins.length; i++) {
+          const a = (i / waveBins.length) * Math.PI * 2 + t * 0.7;
+          const harmonic = Math.abs(Math.sin(t * 7.5 + i * 0.55) * 0.6 + Math.cos(t * 4.2 - i * 0.35) * 0.4);
+          const targetH = ampScale * (0.25 + harmonic * (0.35 + anim.audioLevel * 1.4));
+          waveBins[i] = lerp(waveBins[i], targetH, 0.32);
+          ctx.strokeStyle = secondary(0.72 * anim.wave);
+          ctx.lineWidth = 2.0;
+          ctx.beginPath();
+          ctx.moveTo(cx + Math.cos(a) * baseWaveR, cy + Math.sin(a) * baseWaveR);
+          ctx.lineTo(cx + Math.cos(a) * (baseWaveR + waveBins[i]), cy + Math.sin(a) * (baseWaveR + waveBins[i]));
+          ctx.stroke();
+        }
+      }
+
+      // 8. Orbiting energy particles
+      for (let i = 0; i < particles.length; i++) {
+        const p = particles[i];
+        p.angle += dt * anim.pSpeed * (0.55 + (i % 4) * 0.18);
+        const pr = maxR * (p.radius + 0.03 * Math.sin(t * 2 + p.phase));
+        const px = cx + Math.cos(p.angle) * pr;
+        const py = cy + Math.sin(p.angle) * pr;
+        ctx.fillStyle = (i % 3 === 0 ? secondary : primary)(0.75 * errFlash);
+        ctx.beginPath();
+        ctx.arc(px, py, p.size, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // 9. 3D-style central spherical energy core
+      const coreR = maxR * 0.32 * anim.coreScale * breath;
+      const coreGrad = ctx.createRadialGradient(
+        cx - coreR * 0.26,
+        cy - coreR * 0.26,
+        coreR * 0.08,
+        cx,
+        cy,
+        coreR
+      );
+      coreGrad.addColorStop(0, rgba(255, 255, 255, 0.98));
+      coreGrad.addColorStop(0.28, secondary(0.95));
+      coreGrad.addColorStop(0.68, primary(0.92 * errFlash));
+      coreGrad.addColorStop(1, rgba(anim.r * 0.25, anim.g * 0.25, anim.b * 0.35, 0.95));
+      ctx.fillStyle = coreGrad;
+      ctx.beginPath();
+      ctx.arc(cx, cy, coreR, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Core rim & subtle error warning glyph
+      ctx.strokeStyle = rgba(200, 244, 255, 0.65 * errFlash);
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+      if (currentOrbState === 'error') {
+        ctx.fillStyle = rgba(255, 255, 255, 0.9 * errFlash);
+        ctx.font = `700 ${Math.round(coreR * 0.9)}px Inter, Segoe UI, sans-serif`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('!', cx, cy + 1);
+      }
+
+      requestAnimationFrame(renderArcReactor);
+    }
+    requestAnimationFrame(renderArcReactor);
 
     function showThinking(label = 'Thinking...') {
       if (streamingEl) return;
@@ -468,8 +678,7 @@
     ws.onmessage = (ev) => {
       const msg = JSON.parse(ev.data);
       if (msg.type === 'init') {
-        document.body.dataset.state = msg.state;
-        document.getElementById('stateLabel').textContent = msg.state;
+        setOrbState(msg.state);
         document.getElementById('stateDetail').textContent = msg.detail;
         wakeEnabled = !!msg.wake_enabled;
         wakeToggle.textContent = `Wake Word: ${wakeEnabled ? 'ON' : 'OFF'}`;
@@ -498,17 +707,15 @@
         if (msg.state === 'THINKING') showThinking(msg.detail || 'Thinking...');
         updateStats(msg.stats);
       } else if (msg.type === 'state') {
-        document.body.dataset.state = msg.state;
-        document.getElementById('stateLabel').textContent = msg.state;
+        setOrbState(msg.state);
         if (msg.detail) document.getElementById('stateDetail').textContent = msg.detail;
-        if (msg.state === 'THINKING') {
+        if (msg.state === 'THINKING' || msg.state === 'EXECUTING') {
           showThinking(msg.detail || 'Thinking...');
         } else {
           hideThinking();
         }
       } else if (msg.type === 'level') {
-        const scale = 1 + Math.min(0.32, (msg.level || 0) * 0.35);
-        coreOrb.style.transform = `scale(${scale.toFixed(3)})`;
+        anim.targetAudio = Math.min(1, Math.max(0, Number(msg.level) || 0));
       } else if (msg.type === 'token') {
         hideThinking();
         if (!streamingEl) streamingEl = addMsg('jarvis', '');

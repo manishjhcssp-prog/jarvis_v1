@@ -131,7 +131,8 @@ class JarvisApp:
                 self.hud.set_state("THINKING", "Processing via Antigravity CLI...")
 
                 def on_status(status_text: str) -> None:
-                    self.hud.set_state("THINKING", status_text)
+                    hud_state = "EXECUTING" if status_text.startswith("Running ") else "THINKING"
+                    self.hud.set_state(hud_state, status_text)
                     console.print(f"[dim]  · {status_text}[/dim]")
 
                 t_ask = time.perf_counter()
@@ -196,6 +197,9 @@ class JarvisApp:
                 self.hud.add_message("jarvis", reply.text, meta=meta)
                 console.print(f"[bold green]Jarvis:[/bold green] {reply.text} [dim]({meta})[/dim]")
 
+                if reply.source == "error":
+                    self.hud.set_state("ERROR", "Uplink error — see HUD")
+
                 if speech_stream is not None:
                     speech_stream.finish(fallback_text=reply.text)
                     barge_stop.set()
@@ -204,6 +208,8 @@ class JarvisApp:
                     if first_audio_s is not None:
                         ttft = f"first-token={first_token_s:.2f}s, " if first_token_s is not None else ""
                         console.print(f"[dim]  · Audio latency: {ttft}first-audio={first_audio_s:.2f}s[/dim]")
+                elif reply.source == "error":
+                    time.sleep(2.0)
 
                 detail = (
                     "Wake word active — say 'Hey Jarvis'"
