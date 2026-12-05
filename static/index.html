@@ -339,6 +339,7 @@
   <footer>
     <button id="micBtn">🎙 Talk</button>
     <input id="cmdInput" type="text" placeholder="Type a command for Jarvis (or say 'Hey Jarvis')..." autocomplete="off" />
+    <button id="stopBtn" title="Cancel active task or speech" style="border-color: rgba(248, 113, 113, 0.45); color: #fca5a5;">Stop</button>
     <button id="sendBtn" class="btn-primary">Execute</button>
   </footer>
 
@@ -865,6 +866,7 @@
     };
 
     document.getElementById('sendBtn').onclick = submitInput;
+    document.getElementById('stopBtn').onclick = () => sendAction('stop_task');
     cmdInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') submitInput(); });
     document.getElementById('micBtn').onclick = () => sendAction('mic');
     document.getElementById('orbTrigger').onclick = () => sendAction('mic');

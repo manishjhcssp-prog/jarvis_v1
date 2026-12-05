@@ -105,18 +105,6 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
-        "name": "power_control",
-        "description": "Shutdown, restart, sleep, or cancel shutdown.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "action": {"type": "string", "enum": ["shutdown", "restart", "sleep", "cancel"]},
-                "delay_seconds": {"type": "integer", "minimum": 0, "maximum": 300, "default": 3},
-            },
-            "required": ["action"],
-        },
-    },
-    {
         "name": "remember_fact",
         "description": "Save a persistent fact or preference.",
         "inputSchema": {
@@ -183,7 +171,6 @@ DISPATCH: dict[str, Callable[..., dict[str, Any]]] = {
     "clipboard": system_actions.clipboard,
     "take_screenshot": system_actions.take_screenshot,
     "lock_screen": lambda **kw: system_actions.lock_screen(),
-    "power_control": system_actions.power_control,
     "remember_fact": system_actions.remember_fact,
     "recall_facts": system_actions.recall_facts,
     "forget_fact": system_actions.forget_fact,

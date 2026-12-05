@@ -75,11 +75,17 @@ class JarvisApp:
         self.hud.on_text_command = lambda text: self.handle_command(text, speak_reply=True)
         self.hud.on_trigger_mic = self._trigger_mic
         self.hud.on_stop_speaking = self.voice_out.stop
+        self.hud.on_stop_task = self._stop_all
         self.hud.on_toggle_wake = self._set_wake_enabled
         self.hud.on_change_model = self._set_model
         self.hud.on_change_voice = self._set_voice
         self.hud.on_reset_session = self._reset_session
         self.hud.on_check_connection = self.brain.check_cli_connection
+
+    def _stop_all(self) -> None:
+        self.voice_out.stop()
+        self.brain.cancel_current()
+        self.hud.set_state("IDLE", "Task stopped")
 
     def _trigger_mic(self) -> None:
         self.voice_out.stop()
@@ -201,7 +207,10 @@ class JarvisApp:
                 if reply.duration_seconds:
                     meta_parts.append(f"{reply.duration_seconds:.1f}s")
                 if reply.tokens:
-                    meta_parts.append(f"{reply.tokens} tok")
+                    ctx_k = reply.tokens / 1000.0
+                    delta_k = self.brain.last_token_delta / 1000.0
+                    tok_label = f"ctx {ctx_k:.1f}k (+{delta_k:.1f}k)" if delta_k > 0 else f"ctx {ctx_k:.1f}k"
+                    meta_parts.append(tok_label)
                 meta = " · ".join(meta_parts)
 
                 self.hud.add_message("jarvis", reply.text, meta=meta)

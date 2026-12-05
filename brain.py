@@ -16,6 +16,12 @@ import config
 import system_actions
 
 
+_POWER_VERB_RE = re.compile(
+    r"(?:\b(?:shut\s*down|shutdown|power\s*(?:off|down)|turn\s*off|switch\s*off|reboot|restart|hibernate|sleep)\b|\bshut\b.*\bdown\b|\b(?:turn|switch|power)\b.*\b(?:off|down)\b)"
+)
+_POWER_OBJ_RE = re.compile(r"\b(pc|computer|laptop|machine|system|windows)\b")
+
+
 def _parse_duration_seconds(expr: str) -> int:
     """Parse natural duration expressions like '1 hour 30 minutes' or '45 seconds'."""
     total = 0
@@ -42,6 +48,7 @@ class BrainReply:
     conversation_id: Optional[str] = None
     duration_seconds: float = 0.0
     tokens: int = 0
+    retryable: bool = False
 
 
 class JarvisBrain:
@@ -54,10 +61,14 @@ class JarvisBrain:
         self.conversation_id: Optional[str] = None
         self.turn_count: int = 0
         self.last_tokens: int = 0
+        self.baseline_tokens: int = 0
+        self.last_token_delta: int = 0
         self._pending_power_action: Optional[str] = None
         self._pending_power_at: float = 0.0
         self._agy_proc: Optional[subprocess.Popen[str]] = None
+        self._agy_q: Optional[queue.Queue[Optional[str]]] = None
         self._agy_lock = threading.RLock()
+        self._cancel = threading.Event()
         self._agy_proc_model: str = ""
         self._agy_proc_effort: str = ""
         self._persistent_disabled: bool = False
@@ -71,6 +82,7 @@ class JarvisBrain:
             self.conversation_id = data.get("conversation_id")
             self.turn_count = int(data.get("turn_count") or 0)
             self.last_tokens = int(data.get("last_tokens") or 0)
+            self.baseline_tokens = int(data.get("baseline_tokens") or 0)
             if data.get("model"):
                 self.model = data["model"]
             if data.get("effort"):
@@ -88,6 +100,7 @@ class JarvisBrain:
                         "conversation_id": self.conversation_id,
                         "turn_count": self.turn_count,
                         "last_tokens": self.last_tokens,
+                        "baseline_tokens": self.baseline_tokens,
                         "model": self.model,
                         "effort": self.effort,
                         "voice": self.voice,
@@ -113,15 +126,35 @@ class JarvisBrain:
             self.effort = "medium"
         else:
             self.effort = "low"
-        self.close_persistent_agy()
+        self.cancel_current()
         self._save_session()
 
     def reset_session(self) -> None:
         self.conversation_id = None
         self.turn_count = 0
         self.last_tokens = 0
-        self.close_persistent_agy()
+        self.baseline_tokens = 0
+        self.last_token_delta = 0
+        self.cancel_current()
         self._save_session()
+
+    def cancel_current(self) -> None:
+        """Cancel any in-flight agy.exe turn and terminate the worker without waiting on _agy_lock."""
+        self._cancel.set()
+        proc = self._agy_proc
+        self._agy_proc = None
+        self._agy_q = None
+        if proc is not None:
+            try:
+                if proc.stdin:
+                    proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+            except Exception:
+                pass
 
     def check_cli_connection(self) -> dict[str, object]:
         """Verify agy.exe CLI availability and persistent worker status with zero tokens."""
@@ -161,6 +194,7 @@ class JarvisBrain:
         with self._agy_lock:
             proc = self._agy_proc
             self._agy_proc = None
+            self._agy_q = None
             if proc is not None:
                 try:
                     if proc.stdin:
@@ -202,6 +236,19 @@ class JarvisBrain:
             if fresh and q in {"no", "no sir", "cancel", "abort", "stop", "never mind", "nevermind", "dont", "don't"}:
                 return BrainReply(text=f"{pending.title()} cancelled, sir.", source="local")
 
+        # Broad power-intent guard (placed before length/other checks so long phrasings never reach LLM)
+        if q in {"cancel shutdown", "abort shutdown", "stop shutdown", "cancel restart", "abort restart"}:
+            res = system_actions.power_control("cancel")
+            msg = "Scheduled shutdown cancelled, sir." if res.get("ok") else "No active shutdown was scheduled, sir."
+            return BrainReply(text=msg, source="local")
+
+        if _POWER_VERB_RE.search(q) and (_POWER_OBJ_RE.search(q) or len(words) <= 3):
+            action = "restart" if re.search(r"restart|reboot", q) else "sleep" if re.search(r"hibernate|sleep", q) else "shutdown"
+            self._pending_power_action = action
+            self._pending_power_at = time.monotonic()
+            label = "shut down in three seconds" if action == "shutdown" else "restart in three seconds" if action == "restart" else "put the PC to sleep"
+            return BrainReply(text=f"Are you sure, sir? Say yes to {label}, or no to cancel.", source="local")
+
         if len(words) > 22:
             return None
 
@@ -220,8 +267,12 @@ class JarvisBrain:
         my_kv = re.fullmatch(r"my\s+([a-z0-9\s]{2,40}?)\s+(?:is|are)\s+(.+)", raw_clean, re.IGNORECASE)
         if my_kv:
             key, val = my_kv.group(1).strip().lower(), my_kv.group(2).strip()
-            # Avoid hijacking questions or system status phrases
-            if key and val and not key.startswith(("pc ", "computer ", "laptop ", "system ", "screen ", "volume ", "mic ", "microphone ")):
+            allowed_my_keys = {
+                "name", "nickname", "birthday", "age", "city", "hometown", "country", "email", "phone", "job", "role",
+                "hobby", "hobbies", "goal", "language",
+            }
+            is_fav = key.startswith(("favorite ", "favourite "))
+            if key and val and (key in allowed_my_keys or is_fav):
                 system_actions.remember_fact(key, val)
                 return BrainReply(text=f"Got it, sir. I've saved your {key} as {val}.", source="local")
 
@@ -235,7 +286,9 @@ class JarvisBrain:
         like_match = re.fullmatch(r"i\s+(?:really\s+)?(like|love|prefer)\s+(.+)", raw_clean, re.IGNORECASE)
         if like_match:
             thing = like_match.group(2).strip()
-            if thing and len(words) <= 10:
+            t_words = thing.lower().split()
+            blocked_like = {"when", "if", "because", "that", "to", "it", "you", "this", "jarvis", "me", "him", "her"}
+            if thing and 1 <= len(t_words) <= 3 and not any(w in blocked_like for w in t_words):
                 existing = system_actions.recall_facts("likes").get("facts", {}).get("likes", "")
                 items = [x.strip() for x in existing.split(",") if x.strip()] if existing else []
                 if thing.lower() not in [x.lower() for x in items]:
@@ -272,14 +325,17 @@ class JarvisBrain:
             system_actions.forget_fact("*")
             return BrainReply(text="All saved personal memory has been cleared, sir.", source="local")
 
-        forget_match = re.fullmatch(r"(?:forget|delete|remove)\s+(?:my\s+)?(.+?)(?:\s+from memory)?", q)
+        forget_match = re.fullmatch(r"forget\s+(?:my\s+)?(.+?)(?:\s+from memory)?", q) or re.fullmatch(
+            r"(?:delete|remove)\s+(?:my\s+)?(.+?)\s+from memory", q
+        )
         if forget_match:
             target = forget_match.group(1).strip()
             if target and target not in {"context", "conversation", "session"}:
                 res = system_actions.forget_fact(target)
                 if res.get("ok"):
                     return BrainReply(text=f"Forgotten {', '.join(res['removed'])}, sir.", source="local")
-                return BrainReply(text=f"I didn't find anything saved under {target}, sir.", source="local")
+                # Fall through to LLM if nothing matched in saved memory
+                return None
 
         if len(words) > 9:
             return None
@@ -455,26 +511,6 @@ class JarvisBrain:
             system_actions.lock_screen()
             return BrainReply(text="Workstation locked, sir.", source="local")
 
-        if q in {"cancel shutdown", "abort shutdown", "stop shutdown", "cancel restart", "abort restart"}:
-            res = system_actions.power_control("cancel")
-            msg = "Scheduled shutdown cancelled, sir." if res.get("ok") else "No active shutdown was scheduled, sir."
-            return BrainReply(text=msg, source="local")
-
-        if q in {"shutdown", "shut down", "shutdown pc", "shut down pc", "shutdown my pc", "shut down my pc", "shutdown computer", "turn off pc", "turn off my pc", "power off"}:
-            self._pending_power_action = "shutdown"
-            self._pending_power_at = time.monotonic()
-            return BrainReply(text="Are you sure, sir? Say yes to shut down in three seconds, or no to cancel.", source="local")
-
-        if q in {"restart", "reboot", "restart pc", "restart my pc", "reboot pc", "reboot my pc", "restart computer"}:
-            self._pending_power_action = "restart"
-            self._pending_power_at = time.monotonic()
-            return BrainReply(text="Are you sure, sir? Say yes to restart in three seconds, or no to cancel.", source="local")
-
-        if q in {"sleep pc", "sleep my pc", "put pc to sleep", "sleep computer"}:
-            self._pending_power_action = "sleep"
-            self._pending_power_at = time.monotonic()
-            return BrainReply(text="Are you sure, sir? Say yes to put the PC to sleep, or no to cancel.", source="local")
-
         if q in {"take screenshot", "take a screenshot", "screenshot", "capture screen"}:
             res = system_actions.take_screenshot()
             if res.get("ok"):
@@ -544,18 +580,21 @@ class JarvisBrain:
             if local is not None:
                 return local
 
-        # Prevent unbounded context growth across many turns
+        # Prevent unbounded context growth across many turns (measure token growth since session start)
+        grown_tokens = max(0, self.last_tokens - self.baseline_tokens)
         if self.conversation_id and (
             self.turn_count >= config.MAX_SESSION_TURNS
-            or self.last_tokens >= config.MAX_SESSION_TOKENS
+            or (self.baseline_tokens > 0 and grown_tokens >= config.MAX_SESSION_TOKENS)
         ):
             self.reset_session()
 
+        t0 = time.perf_counter()
         reply = self._run_agy(prompt, use_session=True, on_status=on_status, on_token=on_token)
-        # If resuming a stale conversation failed, automatically retry fresh once
-        if reply.source == "error" and self.conversation_id:
+        # Retry fresh ONLY if failure was a stale/missing conversation (never double-wait on timeouts/offline)
+        if reply.source == "error" and reply.retryable and self.conversation_id:
             self.reset_session()
             reply = self._run_agy(prompt, use_session=False, on_status=on_status, on_token=on_token)
+        reply.duration_seconds = time.perf_counter() - t0
         return reply
 
     def _format_cool_error(self, raw_error: str) -> str:
@@ -601,6 +640,24 @@ class JarvisBrain:
         return "I hit a brief uplink hiccup, sir. Please try again or switch models in the HUD."
 
     def _build_agy_cmd(self, base_args: list[str], use_session: bool) -> list[str]:
+        safety_settings = json.dumps(
+            {
+                "toolPermission": "request-review",
+                "permissions": {
+                    "allow": [
+                        "mcp(jarvis_pc/*)",
+                        "mcp(browsentic/*)",
+                    ],
+                    "deny": [
+                        "command(*)",
+                        "write_file(*)",
+                        "read_file(/Users/manis/.ssh)",
+                        "read_file(/Users/manis/AppData/Local/Google/Chrome/User Data)",
+                        "read_file(*.env)",
+                    ],
+                },
+            }
+        )
         cmd = [
             config.AGY_BIN,
             *base_args,
@@ -608,7 +665,8 @@ class JarvisBrain:
             "stream-json",
             "--print-timeout",
             f"{config.AGY_TIMEOUT_SECONDS}s",
-            "--dangerously-skip-permissions",
+            "--settings",
+            safety_settings,
             "--disable-slash-commands",
             "--model",
             self.model,
@@ -627,6 +685,7 @@ class JarvisBrain:
         on_token: Optional[Callable[[str], None]],
         stop_on_result: bool,
         timeout_seconds: Optional[float] = None,
+        line_q: Optional[queue.Queue[Optional[str]]] = None,
     ) -> tuple[Optional[str], list[str], Optional[str], float, int, Optional[str], bool]:
         response_chunks: list[str] = []
         final_response: Optional[str] = None
@@ -636,27 +695,37 @@ class JarvisBrain:
         error_msg: Optional[str] = None
         saw_result = False
 
-        line_q: queue.Queue[Optional[str]] = queue.Queue()
-
-        def _reader() -> None:
-            try:
-                for raw_line in stdout:
-                    line_q.put(raw_line)
-            finally:
-                line_q.put(None)
-
-        if timeout_seconds is not None:
-            threading.Thread(target=_reader, daemon=True).start()
-            deadline = time.monotonic() + timeout_seconds
-            def _iter_lines():
-                while True:
-                    rem = deadline - time.monotonic()
-                    if rem <= 0:
-                        raise TimeoutError("Antigravity CLI response timed out")
+        if line_q is not None or timeout_seconds is not None:
+            q: queue.Queue[Optional[str]]
+            if line_q is not None:
+                q = line_q
+            else:
+                q = queue.Queue()
+                def _reader() -> None:
                     try:
-                        item = line_q.get(timeout=min(1.0, rem))
+                        for raw_line in stdout:
+                            q.put(raw_line)
+                    finally:
+                        q.put(None)
+                threading.Thread(target=_reader, daemon=True).start()
+
+            idle = float(timeout_seconds or config.AGY_TIMEOUT_SECONDS)
+            hard_cap = time.monotonic() + 300.0
+            last = time.monotonic()
+            def _iter_lines():
+                nonlocal last
+                while True:
+                    if self._cancel.is_set():
+                        raise InterruptedError("Cancelled by user")
+                    now_m = time.monotonic()
+                    if now_m - last > idle or now_m > hard_cap:
+                        raise TimeoutError("Antigravity CLI response timed out")
+                    rem = min(0.5, idle - (now_m - last), hard_cap - now_m)
+                    try:
+                        item = q.get(timeout=max(0.05, rem))
                     except queue.Empty:
                         continue
+                    last = time.monotonic()
                     if item is None:
                         break
                     yield item
@@ -682,7 +751,11 @@ class JarvisBrain:
                     conv_id = step["conversation_id"]
                 if step.get("step_type") == "tool" and on_status:
                     tool_name = step.get("tool_name") or step.get("name") or "tool"
-                    on_status(f"Running {tool_name}")
+                    step_err = step.get("error") or (step.get("tool_info") or {}).get("error")
+                    if step_err:
+                        on_status(f"Blocked {tool_name}: {str(step_err)[:80]}")
+                    else:
+                        on_status(f"Running {tool_name}")
                 delta = step.get("text_delta")
                 if delta:
                     response_chunks.append(delta)
@@ -706,6 +779,29 @@ class JarvisBrain:
 
         return conv_id, response_chunks, final_response, duration, tokens, error_msg, saw_result
 
+    @staticmethod
+    def _is_retryable_session_error(error_msg: str) -> bool:
+        low = (error_msg or "").lower()
+        return any(k in low for k in ("conversation", "session not found", "resume", "invalid id"))
+
+    def _record_session_turn(self, conv_id: Optional[str], tokens: int) -> None:
+        if not conv_id:
+            return
+        if conv_id != self.conversation_id:
+            self.turn_count = 0
+            self.baseline_tokens = 0
+            self.last_tokens = 0
+        self.conversation_id = conv_id
+        self.turn_count += 1
+        if tokens:
+            if self.turn_count == 1 or self.baseline_tokens == 0:
+                self.baseline_tokens = tokens
+                self.last_token_delta = 0
+            else:
+                self.last_token_delta = max(0, tokens - self.last_tokens)
+            self.last_tokens = tokens
+        self._save_session()
+
     def _run_agy_persistent(
         self,
         effective_prompt: str,
@@ -714,35 +810,55 @@ class JarvisBrain:
         on_token: Optional[Callable[[str], None]],
     ) -> Optional[BrainReply]:
         """Send a turn over a persistent agy.exe stream-json process to keep MCP alive."""
+        self._cancel.clear()
         with self._agy_lock:
+            # Drain any stale frames; if a None sentinel is present, the process died between turns
+            saw_eof = False
+            if self._agy_q is not None:
+                while not self._agy_q.empty():
+                    try:
+                        if self._agy_q.get_nowait() is None:
+                            saw_eof = True
+                    except queue.Empty:
+                        break
+
             needs_restart = (
-                self._agy_proc is None
+                saw_eof
+                or self._agy_proc is None
+                or self._agy_q is None
                 or self._agy_proc.poll() is not None
                 or self._agy_proc_model != self.model
                 or self._agy_proc_effort != self.effort
             )
             if needs_restart:
-                if self._agy_proc is not None:
-                    try:
-                        self._agy_proc.terminate()
-                    except Exception:
-                        pass
-                    self._agy_proc = None
-
+                self.close_persistent_agy()
                 cmd = self._build_agy_cmd(["--input-format", "stream-json"], use_session=use_session)
 
                 try:
-                    self._agy_proc = subprocess.Popen(
+                    proc = subprocess.Popen(
                         cmd,
                         cwd=str(config.BASE_DIR),
                         stdin=subprocess.PIPE,
                         stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
                         text=True,
                         encoding="utf-8",
                         errors="replace",
                         bufsize=1,
                     )
+                    q: queue.Queue[Optional[str]] = queue.Queue()
+
+                    def _pump(p: subprocess.Popen[str] = proc, out_q: queue.Queue[Optional[str]] = q) -> None:
+                        try:
+                            assert p.stdout is not None
+                            for line in p.stdout:
+                                out_q.put(line)
+                        finally:
+                            out_q.put(None)
+
+                    threading.Thread(target=_pump, daemon=True).start()
+                    self._agy_proc = proc
+                    self._agy_q = q
                     self._agy_proc_model = self.model
                     self._agy_proc_effort = self.effort
                 except FileNotFoundError:
@@ -752,10 +868,12 @@ class JarvisBrain:
                     )
                 except Exception:
                     self._agy_proc = None
+                    self._agy_q = None
                     return None
 
             proc = self._agy_proc
-            assert proc is not None and proc.stdin is not None and proc.stdout is not None
+            q = self._agy_q
+            assert proc is not None and proc.stdin is not None and q is not None
             try:
                 payload = {
                     "event": "user",
@@ -770,29 +888,35 @@ class JarvisBrain:
                         on_token,
                         stop_on_result=True,
                         timeout_seconds=float(config.AGY_TIMEOUT_SECONDS),
+                        line_q=q,
                     )
                 )
+            except InterruptedError:
+                self.close_persistent_agy()
+                return BrainReply(text="Task cancelled, sir.", source="local", retryable=False)
             except TimeoutError:
                 self.close_persistent_agy()
                 return BrainReply(
                     text=self._format_cool_error("timed out"),
                     source="error",
+                    retryable=False,
                 )
             except Exception:
-                self._agy_proc = None
+                self.close_persistent_agy()
                 return None
 
-        if not saw_result or (error_msg and "stream input" in error_msg.lower()):
+        if error_msg and "stream input" in error_msg.lower():
             self.close_persistent_agy()
             self._persistent_disabled = True
             return None
 
+        if not saw_result:
+            # Transient EOF/crash: recycle process for next turn without permanently disabling persistent mode
+            self.close_persistent_agy()
+            return None
+
         if conv_id and not error_msg:
-            self.conversation_id = conv_id
-            self.turn_count += 1
-            if tokens:
-                self.last_tokens = tokens
-            self._save_session()
+            self._record_session_turn(conv_id, tokens)
 
         if error_msg:
             return BrainReply(
@@ -801,6 +925,7 @@ class JarvisBrain:
                 conversation_id=conv_id,
                 duration_seconds=duration,
                 tokens=tokens,
+                retryable=self._is_retryable_session_error(error_msg),
             )
 
         text = final_response or "".join(response_chunks).strip()
@@ -841,7 +966,7 @@ class JarvisBrain:
                 cmd,
                 cwd=str(config.BASE_DIR),
                 stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
@@ -856,6 +981,7 @@ class JarvisBrain:
             return BrainReply(text=f"Failed to launch Antigravity CLI: {exc}", source="error")
 
         assert proc.stdout is not None
+        self._cancel.clear()
         try:
             conv_id, response_chunks, final_response, duration, tokens, error_msg, _ = self._consume_stream_frames(
                 proc.stdout,
@@ -864,6 +990,12 @@ class JarvisBrain:
                 stop_on_result=False,
                 timeout_seconds=float(config.AGY_TIMEOUT_SECONDS),
             )
+        except InterruptedError:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            return BrainReply(text="Task cancelled, sir.", source="local", retryable=False)
         except TimeoutError:
             try:
                 proc.kill()
@@ -871,17 +1003,10 @@ class JarvisBrain:
                 pass
             return BrainReply(text=self._format_cool_error("timed out"), source="error")
 
-        stderr_tail = ""
-        if proc.stderr is not None:
-            stderr_tail = proc.stderr.read().strip()
         proc.wait()
 
         if conv_id and not error_msg:
-            self.conversation_id = conv_id
-            self.turn_count += 1
-            if tokens:
-                self.last_tokens = tokens
-            self._save_session()
+            self._record_session_turn(conv_id, tokens)
 
         if error_msg:
             return BrainReply(
@@ -890,12 +1015,11 @@ class JarvisBrain:
                 conversation_id=conv_id,
                 duration_seconds=duration,
                 tokens=tokens,
+                retryable=self._is_retryable_session_error(error_msg),
             )
 
         text = final_response or "".join(response_chunks).strip()
         if not text:
-            if stderr_tail:
-                return BrainReply(text=self._format_cool_error(stderr_tail), source="error")
             return BrainReply(text="Done, sir.", source="agy", conversation_id=conv_id, duration_seconds=duration, tokens=tokens)
 
         return BrainReply(

@@ -35,6 +35,7 @@ class HudBridge:
         self.on_text_command: Optional[Callable[[str], None]] = None
         self.on_trigger_mic: Optional[Callable[[], None]] = None
         self.on_stop_speaking: Optional[Callable[[], None]] = None
+        self.on_stop_task: Optional[Callable[[], None]] = None
         self.on_toggle_wake: Optional[Callable[[bool], None]] = None
         self.on_change_model: Optional[Callable[[str], None]] = None
         self.on_change_voice: Optional[Callable[[str], None]] = None
@@ -155,6 +156,8 @@ def create_app(bridge: HudBridge) -> FastAPI:
                     bridge.on_trigger_mic()
                 elif action == "stop_speaking" and bridge.on_stop_speaking:
                     bridge.on_stop_speaking()
+                elif action == "stop_task" and bridge.on_stop_task:
+                    bridge.on_stop_task()
                 elif action == "toggle_wake" and bridge.on_toggle_wake:
                     enabled = bool(data.get("enabled", True))
                     bridge.wake_enabled = enabled
