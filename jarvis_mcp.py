@@ -6,7 +6,12 @@ import json
 import sys
 from typing import Any, Callable
 
+import config
 import system_actions
+import ui_control
+from adapters import games as games_adapter
+from adapters import spotify as spotify_adapter
+from adapters import vscode as vscode_adapter
 
 TOOLS: list[dict[str, Any]] = [
     {
@@ -158,6 +163,201 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {"query": {"type": "string", "default": ""}},
         },
     },
+    {
+        "name": "list_installed_apps",
+        "description": "Search installed Windows apps (max 10 fuzzy matches).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"query": {"type": "string", "default": ""}},
+        },
+    },
+    {
+        "name": "launch_app",
+        "description": "Launch or focus an installed non-blocklisted Windows app by name.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "required": ["name"],
+        },
+    },
+    {
+        "name": "get_ui_state",
+        "description": "Inspect visible UIA controls of a named target window (passwords redacted).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"window": {"type": "string"}},
+            "required": ["window"],
+        },
+    },
+    {
+        "name": "ui_click",
+        "description": "Click a named UIA control in a target window (Tier 3 requires approval_id).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "window": {"type": "string"},
+                "element": {"type": "string"},
+                "approval_id": {"type": "string", "default": ""},
+            },
+            "required": ["window", "element"],
+        },
+    },
+    {
+        "name": "ui_type",
+        "description": "Type text into a non-password UIA control in a target foreground window.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "window": {"type": "string"},
+                "element": {"type": "string"},
+                "text": {"type": "string"},
+            },
+            "required": ["window", "element", "text"],
+        },
+    },
+    {
+        "name": "ui_select",
+        "description": "Select an option in a ComboBox, List, or Tab in a target window.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "window": {"type": "string"},
+                "element": {"type": "string"},
+                "value": {"type": "string"},
+            },
+            "required": ["window", "element", "value"],
+        },
+    },
+    {
+        "name": "ui_scroll",
+        "description": "Scroll up or down inside a target window.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "window": {"type": "string"},
+                "direction": {"type": "string", "enum": ["up", "down"], "default": "down"},
+                "amount": {"type": "integer", "minimum": 1, "maximum": 15, "default": 3},
+            },
+            "required": ["window"],
+        },
+    },
+    {
+        "name": "ui_hotkey",
+        "description": "Send an allow-listed hotkey to a target window (Alt+F4 requires approval_id).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "window": {"type": "string"},
+                "keys": {"type": "string"},
+                "approval_id": {"type": "string", "default": ""},
+            },
+            "required": ["window", "keys"],
+        },
+    },
+    {
+        "name": "read_window_text",
+        "description": "Read visible text from a target window wrapped in <app_data>.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"window": {"type": "string"}},
+            "required": ["window"],
+        },
+    },
+    {
+        "name": "screenshot_window",
+        "description": "Capture a screenshot of a named target window.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"window": {"type": "string"}},
+            "required": ["window"],
+        },
+    },
+    {
+        "name": "close_window_guarded",
+        "description": "Close a window; requires approval_id if unsaved changes exist.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "window": {"type": "string"},
+                "approval_id": {"type": "string", "default": ""},
+            },
+            "required": ["window"],
+        },
+    },
+    {
+        "name": "spotify_search_play",
+        "description": "Search and play a track on Spotify.",
+        "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
+    },
+    {
+        "name": "spotify_pause",
+        "description": "Pause Spotify playback.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "spotify_resume",
+        "description": "Resume Spotify playback.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "spotify_next",
+        "description": "Skip to next Spotify track.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "spotify_previous",
+        "description": "Return to previous Spotify track.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "spotify_queue",
+        "description": "Queue a track on Spotify.",
+        "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
+    },
+    {
+        "name": "spotify_volume",
+        "description": "Set Spotify playback volume (0-100).",
+        "inputSchema": {"type": "object", "properties": {"level": {"type": "integer", "minimum": 0, "maximum": 100}}, "required": ["level"]},
+    },
+    {
+        "name": "spotify_now_playing",
+        "description": "Get currently playing Spotify track.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "spotify_devices",
+        "description": "List available Spotify playback devices.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "vscode_open",
+        "description": "Open an allowed file or folder in VS Code.",
+        "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
+    },
+    {
+        "name": "vscode_goto",
+        "description": "Open an allowed file at a line number in VS Code.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"path": {"type": "string"}, "line": {"type": "integer", "minimum": 1, "default": 1}},
+            "required": ["path"],
+        },
+    },
+    {
+        "name": "launch_game_launcher",
+        "description": "Open Rockstar Games Launcher.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "launch_game",
+        "description": "Launch an installed game by name from Start Menu index.",
+        "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]},
+    },
+    {
+        "name": "close_game_launcher",
+        "description": "Close Rockstar Games Launcher (checks unsaved state).",
+        "inputSchema": {"type": "object", "properties": {"approval_id": {"type": "string", "default": ""}}},
+    },
 ]
 
 DISPATCH: dict[str, Callable[..., dict[str, Any]]] = {
@@ -177,6 +377,31 @@ DISPATCH: dict[str, Callable[..., dict[str, Any]]] = {
     "set_timer": system_actions.set_timer,
     "list_timers": lambda **kw: system_actions.list_timers(),
     "cancel_timer": system_actions.cancel_timer,
+    "list_installed_apps": ui_control.list_installed_apps,
+    "launch_app": ui_control.launch_app,
+    "get_ui_state": ui_control.get_ui_state,
+    "ui_click": ui_control.ui_click,
+    "ui_type": ui_control.ui_type,
+    "ui_select": ui_control.ui_select,
+    "ui_scroll": ui_control.ui_scroll,
+    "ui_hotkey": ui_control.ui_hotkey,
+    "read_window_text": ui_control.read_window_text,
+    "screenshot_window": ui_control.screenshot_window,
+    "close_window_guarded": ui_control.close_window_guarded,
+    "spotify_search_play": spotify_adapter.spotify_search_play,
+    "spotify_pause": lambda **kw: spotify_adapter.spotify_pause(),
+    "spotify_resume": lambda **kw: spotify_adapter.spotify_resume(),
+    "spotify_next": lambda **kw: spotify_adapter.spotify_next(),
+    "spotify_previous": lambda **kw: spotify_adapter.spotify_previous(),
+    "spotify_queue": spotify_adapter.spotify_queue,
+    "spotify_volume": spotify_adapter.spotify_volume,
+    "spotify_now_playing": lambda **kw: spotify_adapter.spotify_now_playing(),
+    "spotify_devices": lambda **kw: spotify_adapter.spotify_devices(),
+    "vscode_open": vscode_adapter.vscode_open,
+    "vscode_goto": vscode_adapter.vscode_goto,
+    "launch_game_launcher": lambda **kw: games_adapter.launch_game_launcher(),
+    "launch_game": games_adapter.launch_game,
+    "close_game_launcher": games_adapter.close_game_launcher,
 }
 
 
@@ -234,7 +459,8 @@ def _handle_request(req: dict[str, Any]) -> None:
             return
 
         try:
-            result = fn(**args)
+            call_args = dict(args) if isinstance(args, dict) else {}
+            result = fn(**call_args)
             _send(
                 {
                     "jsonrpc": "2.0",

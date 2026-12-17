@@ -19,6 +19,7 @@ from brain import JarvisBrain
 import config
 from hud_server import HudBridge, start_hud_thread
 import system_actions
+import ui_control
 
 console = Console()
 
@@ -54,6 +55,11 @@ class JarvisApp:
         msg = f"Reminder, sir: {label}." if label else f"Your {spoken_dur} timer is up, sir."
         console.print(f"\n[bold yellow]Jarvis (Timer):[/bold yellow] {msg}")
         self.hud.add_message("jarvis", msg, meta="timer")
+        if config.UI_CONTROL_ENABLED:
+            ui_control.clear_stale_stop_latch()
+            threading.Thread(target=ui_control.get_app_index, daemon=True).start()
+            ui_control.start_kill_switch_hotkey(on_trigger=self._stop_all)
+
         if self.enable_voice:
             audio.play_chime("done", blocking=False)
             with self._cmd_lock:
@@ -72,7 +78,7 @@ class JarvisApp:
                         self.pause_wake_event.clear()
 
     def _wire_hud(self) -> None:
-        self.hud.on_text_command = lambda text: self.handle_command(text, speak_reply=True)
+        self.hud.on_text_command = lambda text: self.handle_command(text, speak_reply=True, origin="typed")
         self.hud.on_trigger_mic = self._trigger_mic
         self.hud.on_stop_speaking = self.voice_out.stop
         self.hud.on_stop_task = self._stop_all
@@ -110,6 +116,11 @@ class JarvisApp:
         self.hud.set_voice(voice_id)
         msg = f"Voice calibrated to {voice_id}, sir."
         self.hud.add_message("jarvis", msg, meta="voice")
+        if config.UI_CONTROL_ENABLED:
+            ui_control.clear_stale_stop_latch()
+            threading.Thread(target=ui_control.get_app_index, daemon=True).start()
+            ui_control.start_kill_switch_hotkey(on_trigger=self._stop_all)
+
         if self.enable_voice:
             self.hud.set_state("SPEAKING", "Previewing voice...")
             self.voice_out.speak(msg, on_level=self.hud.set_level)
@@ -119,7 +130,26 @@ class JarvisApp:
         self.brain.reset_session()
         self.hud.add_message("jarvis", "Started a fresh conversation session, sir.", meta="session")
 
-    def handle_command(self, text: str, speak_reply: bool = True) -> str:
+    @staticmethod
+    def _is_whisper_loop_or_noise(text: str) -> bool:
+        t = (text or "").strip()
+        if not t or len(t) > 250:
+            return True
+        words = [w.lower().strip(".,!?") for w in t.split() if w.strip(".,!?")]
+        if len(words) > 40:
+            return True
+        if len(words) >= 6:
+            for n in (1, 2, 3):
+                ngrams = [tuple(words[i : i + n]) for i in range(0, len(words) - n + 1, n)]
+                if len(ngrams) >= 3 and len(set(ngrams)) == 1:
+                    return True
+            from collections import Counter
+            counts = Counter(words)
+            if counts.most_common(1)[0][1] >= max(4, len(words) // 2 + 1) and len(set(words)) <= 3:
+                return True
+        return False
+
+    def handle_command(self, text: str, speak_reply: bool = True, origin: str = "typed") -> str:
         clean = text.strip()
         if not clean:
             return ""
@@ -138,7 +168,10 @@ class JarvisApp:
             return "Silenced."
 
         with self._cmd_lock:
+            if origin == "typed":
+                ui_control.auto_clear_non_explicit_latch()
             self.pause_wake_event.set()
+            ui_control.begin_user_turn()
             try:
                 self.voice_out.stop()
                 self.hud.add_message("user", clean)
@@ -149,6 +182,8 @@ class JarvisApp:
                     hud_state = "EXECUTING" if status_text.startswith("Running ") else "THINKING"
                     self.hud.set_state(hud_state, status_text)
                     console.print(f"[dim]  · {status_text}[/dim]")
+                    if speak_reply and self.enable_voice and status_text.startswith("Sending '"):
+                        threading.Thread(target=self.voice_out.speak, args=(status_text,), daemon=True).start()
 
                 t_ask = time.perf_counter()
                 first_token_s: Optional[float] = None
@@ -196,6 +231,7 @@ class JarvisApp:
                         clean,
                         on_status=on_status,
                         on_token=on_token,
+                        origin=origin,
                     )
                 except Exception:
                     if speech_stream is not None:
@@ -256,6 +292,11 @@ class JarvisApp:
         self.hud.set_state("IDLE", "Wake word active — say 'Hey Jarvis'")
         console.print("[bold green]Voice pipeline ready.[/bold green] Say [bold cyan]'Hey Jarvis'[/bold cyan] or press [bold]Enter[/bold] to speak.")
 
+        if config.UI_CONTROL_ENABLED:
+            ui_control.clear_stale_stop_latch()
+            threading.Thread(target=ui_control.get_app_index, daemon=True).start()
+            ui_control.start_kill_switch_hotkey(on_trigger=self._stop_all)
+
         if self.enable_voice:
             self.voice_out.speak("Jarvis systems are online, sir.")
 
@@ -271,8 +312,10 @@ class JarvisApp:
                 break
 
             if reason == "command" and inline_cmd:
+                if self.voice_out.is_speaking or self._is_whisper_loop_or_noise(inline_cmd):
+                    continue
                 audio.play_chime("done", blocking=False)
-                self.handle_command(inline_cmd, speak_reply=True)
+                self.handle_command(inline_cmd, speak_reply=True, origin="voice")
                 time.sleep(0.35)
                 continue
 
@@ -288,9 +331,11 @@ class JarvisApp:
                 self.hud.set_state("IDLE", "No speech detected — say 'Hey Jarvis'")
                 continue
 
+            if self.voice_out.is_speaking:
+                continue
             self.hud.set_state("THINKING", "Transcribing speech...")
             transcript = self.speech_in.transcribe(pcm)
-            if not transcript:
+            if not transcript or self.voice_out.is_speaking or self._is_whisper_loop_or_noise(transcript):
                 audio.play_chime("error", blocking=False)
                 self.hud.set_state("IDLE", "Could not catch that — say 'Hey Jarvis'")
                 continue
@@ -301,7 +346,7 @@ class JarvisApp:
                 transcript = m.group(1).strip()
 
             audio.play_chime("done", blocking=False)
-            self.handle_command(transcript, speak_reply=True)
+            self.handle_command(transcript, speak_reply=True, origin="voice")
             time.sleep(0.35)
 
     def _console_loop(self) -> None:
@@ -356,6 +401,11 @@ class JarvisApp:
             time.sleep(0.4)
             if open_hud:
                 system_actions.open_hud_window(hud_url)
+
+        if config.UI_CONTROL_ENABLED:
+            ui_control.clear_stale_stop_latch()
+            threading.Thread(target=ui_control.get_app_index, daemon=True).start()
+            ui_control.start_kill_switch_hotkey(on_trigger=self._stop_all)
 
         if self.enable_voice:
             vt = threading.Thread(target=self._voice_loop, daemon=True)

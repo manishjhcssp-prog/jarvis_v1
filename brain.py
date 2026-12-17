@@ -16,6 +16,10 @@ from typing import Callable, Optional
 
 import config
 import system_actions
+import ui_control
+from adapters import games as games_adapter
+from adapters import spotify as spotify_adapter
+from adapters import vscode as vscode_adapter
 
 
 _POWER_VERB_RE = re.compile(
@@ -221,7 +225,7 @@ class JarvisBrain:
             if proc is not None:
                 self._kill_proc_tree(proc)
 
-    def try_local_command(self, text: str) -> Optional[BrainReply]:
+    def try_local_command(self, text: str, origin: str = "typed") -> Optional[BrainReply]:
         """Handle ultra-fast deterministic PC commands locally with zero token usage."""
         raw_clean = text.strip().rstrip("?.!")
         q = raw_clean.lower()
@@ -259,6 +263,22 @@ class JarvisBrain:
             self._pending_power_at = time.monotonic()
             label = "shut down in three seconds" if action == "shutdown" else "restart in three seconds" if action == "restart" else "put the PC to sleep"
             return BrainReply(text=f"Are you sure, sir? Say yes to {label}, or no to cancel.", source="local")
+
+        if q in {"re-arm", "rearm", "re-arm ui", "rearm ui", "arm ui"}:
+            ui_control.set_kill_switch(False, f"Re-armed by {origin} command")
+            return BrainReply(text="UI control re-armed, sir.", source="local")
+
+        if re.search(r"\bwhatsapp\b", q) or re.fullmatch(
+            r"(?:send\s+(?:a\s+)?(?:message|text)\s+(?:to\s+)?|message\s+).+",
+            raw_clean,
+            re.IGNORECASE,
+        ):
+            return BrainReply(text="WhatsApp messaging is not supported, sir.", source="local")
+
+        # Near-miss verb guard: never launch YouTube on typos like "paly"
+        if words and words[0] in {"paly", "plya", "ply"} and len(words) >= 2:
+            target = " ".join(raw_clean.split()[1:]).strip()
+            return BrainReply(text=f"Did you mean play {target}?", source="local")
 
         if len(words) > 22:
             return None
@@ -422,8 +442,37 @@ class JarvisBrain:
                 return BrainReply(text=f"Opened YouTube search for {song_query}, sir.", source="local")
 
         if q in {"next track", "next song", "skip song", "skip track"}:
-            system_actions.media_control("next")
+            res = spotify_adapter.spotify_next()
+            if res.get("ok"):
+                return BrainReply(text="Skipped to the next track on Spotify, sir.", source="local")
             return BrainReply(text="Skipped to the next track, sir.", source="local")
+
+        if q in {"pause spotify", "stop spotify"}:
+            res = spotify_adapter.spotify_pause()
+            return BrainReply(text="Paused Spotify, sir." if res.get("ok") else (res.get("error") or "Paused playback, sir."), source="local")
+
+        sp_play = re.fullmatch(r"play\s+(.+?)\s+on\s+spotify", raw_clean, re.IGNORECASE)
+        if sp_play:
+            song_q = sp_play.group(1).strip()
+            res = spotify_adapter.spotify_search_play(song_q)
+            if res.get("ok"):
+                return BrainReply(text=f"Playing {res.get('playing', song_q)} on Spotify, sir.", source="local")
+            return BrainReply(text=res.get("error") or f"Could not play {song_q} on Spotify, sir.", source="local")
+
+        vsc_open = re.fullmatch(r"open\s+(.+?)\s+in\s+(?:vscode|vs\s*code)", raw_clean, re.IGNORECASE)
+        if vsc_open:
+            target_path = vsc_open.group(1).strip()
+            res = vscode_adapter.vscode_open(target_path)
+            if res.get("ok"):
+                return BrainReply(text=f"Opened {target_path} in VS Code, sir.", source="local")
+            return BrainReply(text=res.get("error") or f"Could not open {target_path} in VS Code, sir.", source="local")
+
+        game_m = re.fullmatch(r"launch\s+(?:game\s+)?(.+)", raw_clean, re.IGNORECASE)
+        if game_m and "rockstar" in q or (game_m and any(g in q for g in ("gta", "red dead", "max payne", "bully"))):
+            res = games_adapter.launch_game(game_m.group(1).strip())
+            if res.get("ok"):
+                return BrainReply(text=f"Launching {res.get('app') or res.get('window')}, sir.", source="local")
+            return BrainReply(text=res.get("error") or "Could not launch game, sir.", source="local")
 
         if q in {"previous track", "previous song", "last song"}:
             system_actions.media_control("previous")
@@ -548,6 +597,16 @@ class JarvisBrain:
             raw_act, target = win_match.group(1), win_match.group(2).strip()
             act = "focus" if raw_act == "switch to" else raw_act
             if target and target not in {"tab", "this tab", "the tab", "current tab"}:
+                if act == "close" and config.UI_CONTROL_ENABLED:
+                    res = ui_control.close_window_guarded(target)
+                    if res.get("status") == "confirmation_required":
+                        return BrainReply(
+                            text=f"Approval required to close {target} (unsaved changes), sir. Please approve or deny in the HUD.",
+                            source="local",
+                        )
+                    if res.get("ok"):
+                        return BrainReply(text=f"Closed {res.get('closed', target)}, sir.", source="local")
+                    return BrainReply(text=res.get("error") or f"Could not close {target}, sir.", source="local")
                 res = system_actions.manage_window(act, target)
                 if res.get("ok"):
                     return BrainReply(text=f"Done, sir. {act.title()}ed {target}.", source="local")
@@ -559,21 +618,30 @@ class JarvisBrain:
             "github": "https://github.com",
             "chatgpt": "https://chatgpt.com",
             "reddit": "https://www.reddit.com",
-            "whatsapp web": "https://web.whatsapp.com",
         }
         open_match = re.fullmatch(r"(?:open|launch|start)\s+(.+)", q)
         if open_match:
             target = open_match.group(1).strip()
-            if target in system_actions.APP_ALIASES:
-                res = system_actions.open_application(target)
-                if res.get("ok"):
-                    return BrainReply(text=f"Opening {target}, sir.", source="local")
             if target in SITE_ALIASES:
                 system_actions.open_url(SITE_ALIASES[target])
                 return BrainReply(text=f"Opening {target}, sir.", source="local")
             if re.fullmatch(r"[a-z0-9-]+(?:\.[a-z]{2,})+(?:/\S*)?", target):
                 system_actions.open_url(target)
                 return BrainReply(text=f"Opening {target}, sir.", source="local")
+            if config.UI_CONTROL_ENABLED:
+                res = ui_control.launch_app(target)
+                if res.get("ok"):
+                    verb = "Focusing" if res.get("action") == "focused" else "Opening"
+                    return BrainReply(text=f"{verb} {res.get('app') or res.get('window') or target}, sir.", source="local")
+                if res.get("status") == "ambiguous":
+                    opts = ", ".join(res.get("candidates") or [])
+                    return BrainReply(text=f"Multiple apps match {target}: {opts}. Which one should I open, sir?", source="local")
+                if "blocklisted" in (res.get("error") or "").lower():
+                    return BrainReply(text=res["error"], source="local")
+            if target in system_actions.APP_ALIASES:
+                res = system_actions.open_application(target)
+                if res.get("ok"):
+                    return BrainReply(text=f"Opening {target}, sir.", source="local")
 
         # Remove old duplicate rem_match / recall block (now handled above)
         return None
@@ -584,17 +652,27 @@ class JarvisBrain:
         on_status: Optional[Callable[[str], None]] = None,
         on_token: Optional[Callable[[str], None]] = None,
         allow_local_fastpath: bool = True,
+        origin: str = "typed",
     ) -> BrainReply:
         """Send a command/query through Jarvis (local fast-path first, then Antigravity CLI)."""
         if allow_local_fastpath:
-            local = self.try_local_command(prompt)
+            local = self.try_local_command(prompt, origin=origin)
             if local is not None:
                 return local
 
-        # Prevent unbounded context growth across many turns (measure token growth since session start)
+        # Fast-path disarmed check (<100ms, never calls agy) for UI commands
+        if ui_control.is_ui_disabled() and re.search(
+            r"\b(open|launch|click|type|scroll|close|vscode|spotify|game|ui)\b",
+            prompt,
+            re.IGNORECASE,
+        ):
+            return BrainReply(text="UI is disarmed, press Re-arm or say 're-arm'", source="local")
+
+        # Prevent unbounded context growth across many turns (reset if total ctx OR growth hits cap)
         grown_tokens = max(0, self.last_tokens - self.baseline_tokens)
         if self.conversation_id and (
             self.turn_count >= config.MAX_SESSION_TURNS
+            or self.last_tokens >= config.MAX_SESSION_TOKENS
             or (self.baseline_tokens > 0 and grown_tokens >= config.MAX_SESSION_TOKENS)
         ):
             self.reset_session()

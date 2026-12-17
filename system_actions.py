@@ -52,7 +52,6 @@ APP_ALIASES: dict[str, tuple[str, list[str]]] = {
     "vs code": ("code", []),
     "code": ("code", []),
     "spotify": ("spotify:", []),
-    "whatsapp": ("whatsapp:", []),
     "antigravity": (os.path.expandvars(r"%LOCALAPPDATA%\Programs\antigravity\Antigravity.exe"), []),
 }
 

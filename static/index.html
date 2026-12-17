@@ -192,6 +192,58 @@
     }
     .conn-status.ok { color: #34d399; }
     .conn-status.err { color: #f87171; }
+    .ui-feed-box {
+      width: 100%;
+      margin-top: 10px;
+      border-top: 1px solid var(--border);
+      padding-top: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .ui-feed-hdr {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 11px;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+    }
+    .ui-feed {
+      max-height: 110px;
+      overflow-y: auto;
+      font-size: 11px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .ui-feed-item {
+      padding: 4px 7px;
+      border-radius: 6px;
+      background: rgba(15, 23, 42, 0.75);
+      border: 1px solid rgba(148, 163, 184, 0.16);
+      color: var(--text);
+      word-break: break-word;
+    }
+    .ui-feed-item.blocked { border-color: rgba(248, 113, 113, 0.45); color: #fca5a5; }
+    .ui-feed-item.confirmation_required { border-color: rgba(251, 191, 36, 0.5); color: #fde68a; }
+    .approval-card {
+      margin: 6px 20px 0;
+      padding: 10px 14px;
+      border-radius: 12px;
+      background: rgba(245, 158, 11, 0.12);
+      border: 1px solid rgba(251, 191, 36, 0.55);
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 13px;
+    }
+    .approval-card.show { display: flex; }
+    .approval-btns { display: flex; gap: 8px; flex-shrink: 0; }
+    .btn-approve { background: rgba(16, 185, 129, 0.22); border-color: #34d399; color: #a7f3d0; }
+    .btn-deny { background: rgba(239, 68, 68, 0.2); border-color: #f87171; color: #fecaca; }
 
     .chat-panel {
       background: var(--panel);
@@ -329,9 +381,24 @@
         <button class="conn-btn" id="connCheckBtn" onclick="checkCliConnection()">Check CLI Connection</button>
         <div class="conn-status" id="connStatus"></div>
       </div>
+
+      <div class="ui-feed-box">
+        <div class="ui-feed-hdr">
+          <span>UI Action Feed</span>
+          <button id="rearmBtn" style="display:none; padding:2px 8px; font-size:10px; border-color:#fbbf24; color:#fde68a;" onclick="sendAction('rearm_ui')">Re-arm UI</button>
+        </div>
+        <div class="ui-feed" id="uiFeed"></div>
+      </div>
     </section>
 
     <section class="chat-panel">
+      <div class="approval-card" id="approvalCard">
+        <span id="approvalSummary">Approval required</span>
+        <div class="approval-btns">
+          <button class="btn-approve" id="approveBtn">Approve</button>
+          <button class="btn-deny" id="denyBtn">Deny</button>
+        </div>
+      </div>
       <div class="chat-log" id="chatLog"></div>
     </section>
   </main>
@@ -340,6 +407,7 @@
     <button id="micBtn">🎙 Talk</button>
     <input id="cmdInput" type="text" placeholder="Type a command for Jarvis (or say 'Hey Jarvis')..." autocomplete="off" />
     <button id="stopBtn" title="Cancel active task or speech" style="border-color: rgba(248, 113, 113, 0.45); color: #fca5a5;">Stop</button>
+    <button id="killUiBtn" title="Disarm all UI control until Re-arm" onclick="sendAction('kill_ui')" style="border-color: rgba(239, 68, 68, 0.7); background: rgba(127, 29, 29, 0.35); color: #fecaca;">KILL UI</button>
     <button id="sendBtn" class="btn-primary">Execute</button>
   </footer>
 
@@ -811,6 +879,7 @@
           addMsg(m.role, m.text, m.meta);
         });
         if (msg.state === 'THINKING' || msg.state === 'EXECUTING') showThinking(msg.detail || 'Thinking...');
+        document.getElementById('rearmBtn').style.display = msg.ui_disabled ? 'inline-block' : 'none';
         updateStats(msg.stats);
       } else if (msg.type === 'state') {
         setOrbState(msg.state);
@@ -862,6 +931,30 @@
         const el = document.getElementById('connStatus');
         el.className = 'conn-status ' + (msg.ok ? 'ok' : 'err');
         el.textContent = msg.detail || (msg.ok ? 'Connected' : 'Disconnected');
+      } else if (msg.type === 'ui_status') {
+        document.getElementById('rearmBtn').style.display = msg.disabled ? 'inline-block' : 'none';
+      } else if (msg.type === 'ui_action') {
+        const feed = document.getElementById('uiFeed');
+        const item = document.createElement('div');
+        item.className = 'ui-feed-item ' + (msg.status || '');
+        item.textContent = `[${msg.status}] ${msg.tool} (${msg.window || '-'} / ${msg.element || '-'})`;
+        feed.appendChild(item);
+        while (feed.children.length > 25) feed.removeChild(feed.firstChild);
+        feed.scrollTop = feed.scrollHeight;
+      } else if (msg.type === 'approval_request') {
+        const card = document.getElementById('approvalCard');
+        document.getElementById('approvalSummary').textContent = `Tier 3 Approval: ${msg.summary}`;
+        card.classList.add('show');
+        document.getElementById('approveBtn').onclick = () => {
+          if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'approve', action_id: msg.action_id }));
+          card.classList.remove('show');
+        };
+        document.getElementById('denyBtn').onclick = () => {
+          if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'deny', action_id: msg.action_id }));
+          card.classList.remove('show');
+        };
+      } else if (msg.type === 'approval_resolved') {
+        document.getElementById('approvalCard').classList.remove('show');
       }
     };
 

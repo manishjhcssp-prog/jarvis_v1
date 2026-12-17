@@ -70,3 +70,17 @@ CHROME_PROFILE_DIR = os.environ.get("JARVIS_CHROME_PROFILE", "Profile 14")
 # Persistence
 MEMORY_FILE = DATA_DIR / "memory.json"
 SESSION_FILE = DATA_DIR / "session.json"
+
+# Universal UI Control (App Discovery + Windows UIA + Kill Switch)
+UI_CONTROL_ENABLED = os.environ.get("JARVIS_UI_CONTROL", "1").strip().lower() not in {"0", "false", "no", "off"}
+UI_MAX_ACTIONS_PER_TURN = int(os.environ.get("JARVIS_UI_MAX_ACTIONS", "25"))
+UI_MAX_SECONDS_PER_TURN = float(os.environ.get("JARVIS_UI_MAX_SECONDS", "120"))
+UI_MIN_ACTION_INTERVAL = float(os.environ.get("JARVIS_UI_MIN_INTERVAL", "0.15"))
+UI_ACTION_LOG_FILE = DATA_DIR / "ui_actions.jsonl"
+UI_STATE_FILE = DATA_DIR / "ui_control_state.json"
+SPOTIFY_CACHE_FILE = DATA_DIR / "spotify_token.json"
+VSCODE_ALLOWED_ROOTS = [
+    BASE_DIR,
+    Path.home() / "Documents",
+    Path.home() / "Desktop",
+]

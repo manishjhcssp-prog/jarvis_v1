@@ -15,6 +15,7 @@ import uvicorn
 
 import config
 import system_actions
+import ui_control
 
 
 class HudBridge:
@@ -39,6 +40,7 @@ class HudBridge:
         self.on_trigger_mic: Optional[Callable[[], None]] = None
         self.on_stop_speaking: Optional[Callable[[], None]] = None
         self.on_stop_task: Optional[Callable[[], None]] = None
+        self.on_rearm_ui: Optional[Callable[[], None]] = None
         self.on_toggle_wake: Optional[Callable[[bool], None]] = None
         self.on_change_model: Optional[Callable[[str], None]] = None
         self.on_change_voice: Optional[Callable[[str], None]] = None
@@ -113,6 +115,7 @@ class HudBridge:
             "voices": [{"id": v[0], "label": v[1]} for v in config.AVAILABLE_VOICES],
             "messages": self.messages,
             "stats": stats,
+            "ui_disabled": ui_control.is_ui_disabled(),
         }
 
 
@@ -122,14 +125,54 @@ def create_app(bridge: HudBridge) -> FastAPI:
         bridge.attach_loop(asyncio.get_running_loop())
 
         async def telemetry_loop() -> None:
+            log_offset = config.UI_ACTION_LOG_FILE.stat().st_size if config.UI_ACTION_LOG_FILE.exists() else 0
+            seen_approvals: set[str] = set()
+            tick = 0
             while True:
-                await asyncio.sleep(3.0)
-                if bridge._clients:
+                await asyncio.sleep(0.3)
+                tick += 1
+                if not bridge._clients:
+                    continue
+                if tick % 5 == 0:
                     try:
                         stats = await asyncio.to_thread(system_actions.get_system_status)
                         await bridge._broadcast(json.dumps({"type": "stats", "stats": stats}))
                     except Exception:
                         pass
+                try:
+                    if config.UI_ACTION_LOG_FILE.exists():
+                        size = config.UI_ACTION_LOG_FILE.stat().st_size
+                        if size < log_offset:
+                            log_offset = 0
+                        if size > log_offset:
+                            with config.UI_ACTION_LOG_FILE.open("r", encoding="utf-8", errors="replace") as f:
+                                f.seek(log_offset)
+                                new_lines = f.read().splitlines()
+                                log_offset = f.tell()
+                            for ln in new_lines[-12:]:
+                                try:
+                                    ev = json.loads(ln)
+                                    await bridge._broadcast(json.dumps({"type": "ui_action", **ev}))
+                                except Exception:
+                                    pass
+                    st = ui_control._read_state()
+                    for aid, ap in (st.get("pending_approvals") or {}).items():
+                        if ap.get("status") == "pending" and aid not in seen_approvals:
+                            seen_approvals.add(aid)
+                            await bridge._broadcast(
+                                json.dumps(
+                                    {
+                                        "type": "approval_request",
+                                        "action_id": aid,
+                                        "summary": ap.get("summary", ""),
+                                        "tool": ap.get("tool", ""),
+                                        "window": ap.get("window", ""),
+                                        "expires_at": ap.get("expires_at", 0),
+                                    }
+                                )
+                            )
+                except Exception:
+                    pass
 
         task = asyncio.create_task(telemetry_loop())
         try:
@@ -194,8 +237,23 @@ def create_app(bridge: HudBridge) -> FastAPI:
                     bridge.on_trigger_mic()
                 elif action == "stop_speaking" and bridge.on_stop_speaking:
                     bridge.on_stop_speaking()
-                elif action == "stop_task" and bridge.on_stop_task:
-                    bridge.on_stop_task()
+                elif action == "stop_task":
+                    if bridge.on_stop_task:
+                        bridge.on_stop_task()
+                elif action == "kill_ui":
+                    ui_control.set_kill_switch(True, "HUD kill button")
+                    if bridge.on_stop_task:
+                        bridge.on_stop_task()
+                    bridge._emit({"type": "ui_status", "disabled": True})
+                    bridge.set_state("IDLE", "UI disarmed by KILL UI")
+                elif action == "rearm_ui":
+                    ui_control.set_kill_switch(False, "Re-armed from HUD")
+                    if bridge.on_rearm_ui:
+                        bridge.on_rearm_ui()
+                    bridge._emit({"type": "ui_status", "disabled": False})
+                elif data.get("type") in ("approve", "deny") and data.get("action_id"):
+                    res = ui_control.resolve_approval(str(data["action_id"]), approved=(data.get("type") == "approve"))
+                    bridge._emit({"type": "approval_resolved", **res})
                 elif action == "toggle_wake" and bridge.on_toggle_wake:
                     enabled = bool(data.get("enabled", True))
                     bridge.wake_enabled = enabled
