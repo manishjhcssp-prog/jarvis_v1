@@ -162,7 +162,15 @@ class JarvisApp:
         self._last_cmd_at = now_m
 
         # Instant interrupt commands
-        if clean.lower().rstrip("!.?") in {"stop", "quiet", "shut up", "stop speaking", "silence"}:
+        low_cmd = clean.lower().rstrip("!.?")
+        if low_cmd in {"stop", "jarvis stop"}:
+            self.voice_out.stop()
+            self.brain.cancel_current()
+            ui_control.set_kill_switch(True, reason="HUD kill button")
+            self.hud._emit({"type": "ui_status", "disabled": True})
+            self.hud.set_state("IDLE", "UI disarmed by stop command")
+            return "Stopped and UI control disarmed."
+        if low_cmd in {"quiet", "shut up", "stop speaking", "silence"}:
             self.voice_out.stop()
             self.hud.set_state("IDLE", "Speech silenced")
             return "Silenced."

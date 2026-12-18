@@ -938,7 +938,7 @@ def _connect_uia_window(hwnd: int):
 
 def _is_password_ctrl(ctrl) -> bool:
     try:
-        return bool(ctrl.element_info.control.CurrentIsPassword)
+        return bool(ctrl.element_info.element.CurrentIsPassword)
     except Exception:
         return False
 

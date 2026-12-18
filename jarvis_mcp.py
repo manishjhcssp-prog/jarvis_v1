@@ -12,6 +12,7 @@ import ui_control
 from adapters import games as games_adapter
 from adapters import spotify as spotify_adapter
 from adapters import vscode as vscode_adapter
+import desktop_control
 
 TOOLS: list[dict[str, Any]] = [
     {
@@ -378,7 +379,7 @@ DISPATCH: dict[str, Callable[..., dict[str, Any]]] = {
     "list_timers": lambda **kw: system_actions.list_timers(),
     "cancel_timer": system_actions.cancel_timer,
     "list_installed_apps": ui_control.list_installed_apps,
-    "launch_app": ui_control.launch_app,
+    "launch_app": lambda **kw: ui_control.launch_app(kw["name"] if "name" in kw else kw["app"]),
     "get_ui_state": ui_control.get_ui_state,
     "ui_click": ui_control.ui_click,
     "ui_type": ui_control.ui_type,
@@ -403,6 +404,9 @@ DISPATCH: dict[str, Callable[..., dict[str, Any]]] = {
     "launch_game": games_adapter.launch_game,
     "close_game_launcher": games_adapter.close_game_launcher,
 }
+
+TOOLS.extend(desktop_control.TOOLS)
+DISPATCH.update(desktop_control.DISPATCH)
 
 
 def _send(payload: dict[str, Any]) -> None:

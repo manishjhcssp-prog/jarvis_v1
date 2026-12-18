@@ -264,16 +264,13 @@ class JarvisBrain:
             label = "shut down in three seconds" if action == "shutdown" else "restart in three seconds" if action == "restart" else "put the PC to sleep"
             return BrainReply(text=f"Are you sure, sir? Say yes to {label}, or no to cancel.", source="local")
 
+        if q in {"stop", "jarvis stop"}:
+            ui_control.set_kill_switch(True, reason="HUD kill button")
+            return BrainReply(text="Stopped and UI control disarmed, sir. Re-arm it from the HUD.", source="local")
+
         if q in {"re-arm", "rearm", "re-arm ui", "rearm ui", "arm ui"}:
             ui_control.set_kill_switch(False, f"Re-armed by {origin} command")
             return BrainReply(text="UI control re-armed, sir.", source="local")
-
-        if re.search(r"\bwhatsapp\b", q) or re.fullmatch(
-            r"(?:send\s+(?:a\s+)?(?:message|text)\s+(?:to\s+)?|message\s+).+",
-            raw_clean,
-            re.IGNORECASE,
-        ):
-            return BrainReply(text="WhatsApp messaging is not supported, sir.", source="local")
 
         # Near-miss verb guard: never launch YouTube on typos like "paly"
         if words and words[0] in {"paly", "plya", "ply"} and len(words) >= 2:
