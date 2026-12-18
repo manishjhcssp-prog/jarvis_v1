@@ -227,6 +227,20 @@ def _open_in_jarvis_chrome(url: Optional[str] = None) -> tuple[bool, str]:
     return True, "ok"
 
 
+def ensure_jarvis_chrome_running() -> tuple[bool, str]:
+    """Ensure Jarvis's dedicated Chrome profile (for Browsentic) is running."""
+    target_flag = f"--profile-directory={config.CHROME_PROFILE_DIR}".lower()
+    try:
+        for proc in psutil.process_iter(["name", "cmdline"]):
+            if (proc.info.get("name") or "").lower() == "chrome.exe":
+                cmd_str = " ".join(proc.info.get("cmdline") or []).lower()
+                if target_flag in cmd_str:
+                    return True, "already_running"
+    except Exception:
+        pass
+    return _open_in_jarvis_chrome()
+
+
 def open_application(name_or_path: str) -> dict[str, Any]:
     """Launch an allow-listed Windows desktop application by friendly alias."""
     raw = name_or_path.strip()

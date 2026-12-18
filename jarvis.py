@@ -410,6 +410,9 @@ class JarvisApp:
             if open_hud:
                 system_actions.open_hud_window(hud_url)
 
+        # Keep dedicated Chrome Profile 14 (Browsentic) running whenever Jarvis is active
+        threading.Thread(target=system_actions.ensure_jarvis_chrome_running, daemon=True).start()
+
         if config.UI_CONTROL_ENABLED:
             ui_control.clear_stale_stop_latch()
             threading.Thread(target=ui_control.get_app_index, daemon=True).start()

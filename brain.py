@@ -619,6 +619,11 @@ class JarvisBrain:
         open_match = re.fullmatch(r"(?:open|launch|start)\s+(.+)", q)
         if open_match:
             target = open_match.group(1).strip()
+            if target in {"chrome", "google chrome"}:
+                res = system_actions.open_application("chrome")
+                if res.get("ok"):
+                    return BrainReply(text=f"Opening Chrome ({config.CHROME_PROFILE_DIR}), sir.", source="local")
+                return BrainReply(text=res.get("error") or "Could not open Chrome, sir.", source="local")
             if target in SITE_ALIASES:
                 system_actions.open_url(SITE_ALIASES[target])
                 return BrainReply(text=f"Opening {target}, sir.", source="local")
@@ -686,6 +691,13 @@ class JarvisBrain:
     def _format_cool_error(self, raw_error: str) -> str:
         """Translate raw CLI/network errors into crisp, in-character J.A.R.V.I.S. responses."""
         low = (raw_error or "").lower()
+        if "timed out" in low or "timeout" in low:
+            detail = re.sub(r"^timed\s*out\s*[:\-]?\s*", "", (raw_error or "").strip(), flags=re.IGNORECASE).strip()
+            suffix = f" ({detail[:180]})" if detail else ""
+            return (
+                f"Antigravity CLI timed out{suffix}, sir. "
+                "Local PC controls, timers, and memory remain active."
+            )
         if any(
             k in low
             for k in (
@@ -700,8 +712,6 @@ class JarvisBrain:
                 "offline",
                 "dial tcp",
                 "tls handshake",
-                "timed out",
-                "timeout",
                 "unavailable",
                 "econnrefused",
                 "enotfound",
@@ -803,6 +813,7 @@ class JarvisBrain:
             idle = float(timeout_seconds or config.AGY_TIMEOUT_SECONDS)
             hard_cap = time.monotonic() + 300.0
             last = time.monotonic()
+            self._last_agy_detail = ""
             def _iter_lines():
                 nonlocal last
                 while True:
@@ -810,7 +821,8 @@ class JarvisBrain:
                         raise InterruptedError("Cancelled by user")
                     now_m = time.monotonic()
                     if now_m - last > idle or now_m > hard_cap:
-                        raise TimeoutError("Antigravity CLI response timed out")
+                        detail = getattr(self, "_last_agy_detail", "") or "no frames received"
+                        raise TimeoutError(detail)
                     rem = min(0.5, idle - (now_m - last), hard_cap - now_m)
                     try:
                         item = q.get(timeout=max(0.05, rem))
@@ -831,6 +843,7 @@ class JarvisBrain:
             try:
                 frame = json.loads(line)
             except json.JSONDecodeError:
+                self._last_agy_detail = line[:200]
                 continue
 
             event = frame.get("event")
@@ -840,9 +853,14 @@ class JarvisBrain:
                 step = frame.get("step_update") or {}
                 if step.get("conversation_id"):
                     conv_id = step["conversation_id"]
+                tool_name = step.get("tool_name") or step.get("name")
+                step_err = step.get("error") or (step.get("tool_info") or {}).get("error")
+                if step_err:
+                    self._last_agy_detail = f"{tool_name or 'tool'}: {str(step_err)[:180]}"
+                elif tool_name:
+                    self._last_agy_detail = f"waiting on tool {tool_name}"
                 if step.get("step_type") == "tool" and on_status:
-                    tool_name = step.get("tool_name") or step.get("name") or "tool"
-                    step_err = step.get("error") or (step.get("tool_info") or {}).get("error")
+                    tool_name = tool_name or "tool"
                     if step_err:
                         on_status(f"Blocked {tool_name}: {str(step_err)[:80]}")
                     else:
@@ -985,10 +1003,10 @@ class JarvisBrain:
             except InterruptedError:
                 self.close_persistent_agy()
                 return BrainReply(text="Task cancelled, sir.", source="local", retryable=False)
-            except TimeoutError:
+            except TimeoutError as exc:
                 self.close_persistent_agy()
                 return BrainReply(
-                    text=self._format_cool_error("timed out"),
+                    text=self._format_cool_error(f"timed out: {exc}"),
                     source="error",
                     retryable=False,
                 )
@@ -1087,12 +1105,12 @@ class JarvisBrain:
             except Exception:
                 pass
             return BrainReply(text="Task cancelled, sir.", source="local", retryable=False)
-        except TimeoutError:
+        except TimeoutError as exc:
             try:
                 proc.kill()
             except Exception:
                 pass
-            return BrainReply(text=self._format_cool_error("timed out"), source="error")
+            return BrainReply(text=self._format_cool_error(f"timed out: {exc}"), source="error")
 
         proc.wait()
 
