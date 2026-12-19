@@ -5,312 +5,666 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>J.A.R.V.I.S. // Local Command Interface</title>
   <style>
-    :root {
-      --bg: #030812;
-      --panel: rgba(9, 20, 38, 0.72);
-      --border: rgba(56, 189, 248, 0.24);
-      --cyan: #38bdf8;
-      --cyan-bright: #7dd3fc;
-      --amber: #f59e0b;
-      --emerald: #34d399;
-      --violet: #a78bfa;
-      --text: #e2e8f0;
-      --muted: #94a3b8;
+    @property --border-angle {
+      syntax: "<angle>";
+      initial-value: 0deg;
+      inherits: false;
     }
 
+    :root {
+      --bg: #030812;
+      --bg-rad: #0a1b36;
+      --panel: rgba(9, 20, 38, 0.78);
+      --panel-strong: rgba(12, 24, 46, 0.92);
+      --border: rgba(56, 189, 248, 0.24);
+      --accent: #38bdf8;
+      --accent-bright: #7dd3fc;
+      --accent-rgb: 56, 189, 248;
+      --state-color: #22c7ff;
+      --state-rgb: 34, 199, 255;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+      --ok: #34d399;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --radius: 14px;
+      --sp: 8px;
+      --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+    }
+
+    body[data-theme="gold"] {
+      --bg: #0f0b04;
+      --bg-rad: #281b07;
+      --panel: rgba(28, 20, 8, 0.8);
+      --panel-strong: rgba(34, 24, 9, 0.94);
+      --border: rgba(245, 158, 11, 0.28);
+      --accent: #f59e0b;
+      --accent-bright: #fcd34d;
+      --accent-rgb: 245, 158, 11;
+    }
+
+    body[data-theme="red"] {
+      --bg: #110406;
+      --bg-rad: #2d090f;
+      --panel: rgba(32, 9, 14, 0.82);
+      --panel-strong: rgba(40, 11, 17, 0.94);
+      --border: rgba(248, 113, 113, 0.3);
+      --accent: #f87171;
+      --accent-bright: #fecaca;
+      --accent-rgb: 248, 113, 113;
+    }
+
+    /* Stage 7: State-driven theming (smooth 600ms transitions) */
+    body[data-state="IDLE"] { --state-color: #22c7ff; --state-rgb: 34, 199, 255; }
+    body[data-state="LISTENING"] { --state-color: #7ee8ff; --state-rgb: 126, 232, 255; }
+    body[data-state="THINKING"] { --state-color: #f59e0b; --state-rgb: 245, 158, 11; }
+    body[data-state="SPEAKING"] { --state-color: #2dd4bf; --state-rgb: 45, 212, 191; }
+    body[data-state="ACTING"],
+    body[data-state="EXECUTING"] { --state-color: #3b82f6; --state-rgb: 59, 130, 246; }
+    body[data-state="ERROR"] { --state-color: #ef4444; --state-rgb: 239, 68, 68; }
+    body[data-state="KILLED"] { --state-color: #64748b; --state-rgb: 100, 116, 139; }
+
     * { box-sizing: border-box; margin: 0; padding: 0; }
+
     body {
-      background: radial-gradient(circle at 50% 25%, #0a1b36 0%, #030812 68%);
+      background: radial-gradient(circle at 50% 20%, var(--bg-rad) 0%, var(--bg) 70%);
       color: var(--text);
       font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
       height: 100vh;
       display: grid;
       grid-template-rows: auto minmax(0, 1fr) auto;
       overflow: hidden;
+      position: relative;
+      transition: box-shadow 0.4s var(--ease);
+    }
+
+    /* Stage 2: Background canvas & sweeping scanline */
+    #bgCanvas {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+      z-index: 0;
+    }
+
+    .scanline-sweep {
+      position: fixed;
+      left: 0;
+      right: 0;
+      top: 0;
+      height: 120px;
+      pointer-events: none;
+      z-index: 0;
+      background: linear-gradient(180deg, transparent 0%, rgba(var(--state-rgb), 0.06) 50%, transparent 100%);
+      transform: translateY(-130px);
+      animation: scanSweep 8s linear infinite;
+      will-change: transform;
+    }
+    body[data-effects="low"] .scanline-sweep,
+    body[data-effects="off"] .scanline-sweep { display: none; }
+
+    .kill-flash-overlay {
+      position: fixed;
+      inset: 0;
+      background: rgba(239, 68, 68, 0.28);
+      pointer-events: none;
+      opacity: 0;
+      z-index: 50;
+    }
+    .kill-flash-overlay.flash { animation: killFlash 0.32s ease-out; }
+    body.shake { animation: screenShake 0.15s linear; }
+
+    body.killed {
+      box-shadow: inset 0 0 0 2px rgba(239, 68, 68, 0.7), inset 0 0 42px rgba(239, 68, 68, 0.16);
+    }
+
+    header, main, footer { position: relative; z-index: 1; }
+
+    /* Stage 5: Boot sequence stagger */
+    .boot-item {
+      opacity: 1;
+      transform: translateY(0);
+      transition: opacity 0.38s var(--ease), transform 0.38s var(--ease);
+    }
+    body.booting .boot-item {
+      opacity: 0;
+      transform: translateY(14px);
     }
 
     header {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding: 14px 24px;
-      border-bottom: 1px solid var(--border);
-      background: rgba(3, 8, 18, 0.8);
+      padding: calc(var(--sp) * 1.5) max(24px, calc(100vw - env(titlebar-area-width, 100vw) + 16px)) calc(var(--sp) * 1.5) calc(var(--sp) * 3);
+      border-bottom: 1px solid rgba(var(--state-rgb), 0.26);
+      background: rgba(3, 8, 18, 0.86);
       backdrop-filter: blur(12px);
-      gap: 16px;
+      gap: calc(var(--sp) * 1.5);
       flex-wrap: wrap;
+      transition: border-color 0.6s var(--ease);
     }
 
+    .brand-group { display: flex; align-items: center; gap: calc(var(--sp) * 1.5); flex-wrap: wrap; }
     .brand {
-      display: flex;
-      align-items: center;
-      gap: 12px;
-      letter-spacing: 0.22em;
-      font-weight: 700;
-      font-size: 15px;
-      color: var(--cyan-bright);
+      display: flex; align-items: center; gap: 10px;
+      letter-spacing: 0.2em; font-weight: 700; font-size: 14px;
+      color: var(--accent-bright); white-space: nowrap;
     }
-    .dot {
+
+    .conn-dot {
       width: 10px; height: 10px; border-radius: 50%;
-      background: var(--cyan);
-      box-shadow: 0 0 12px var(--cyan);
+      background: var(--danger); box-shadow: 0 0 10px var(--danger);
+      transition: background 0.3s, box-shadow 0.3s; flex-shrink: 0;
     }
+    .conn-dot.connected { background: var(--ok); box-shadow: 0 0 10px var(--ok); }
+    .conn-dot.reconnecting { background: var(--warn); box-shadow: 0 0 10px var(--warn); animation: pulseSoft 1.2s infinite; }
 
-    .telemetry {
-      display: flex;
-      gap: 12px;
-      align-items: center;
-      flex-wrap: wrap;
-      font-size: 12px;
-      color: var(--muted);
+    .pc-chip {
+      display: inline-flex; align-items: center; gap: 8px;
+      height: 30px; padding: 0 10px; border-radius: 999px;
+      font-size: 11px; font-weight: 700; letter-spacing: 0.06em;
+      border: 1px solid rgba(52, 211, 153, 0.45);
+      background: rgba(16, 185, 129, 0.14); color: #a7f3d0; white-space: nowrap;
+      transition: all 0.25s var(--ease);
     }
+    .pc-chip.killed {
+      border-color: rgba(239, 68, 68, 0.75);
+      background: rgba(127, 29, 29, 0.45); color: #fecaca;
+    }
+    .pc-rearm-inline {
+      height: 20px; padding: 0 8px; font-size: 10px; border-radius: 999px;
+      border: 1px solid #fbbf24; background: rgba(245, 158, 11, 0.2);
+      color: #fde68a; display: none;
+    }
+    .pc-chip.killed .pc-rearm-inline { display: inline-flex; align-items: center; }
+
+    .stats-group { display: flex; align-items: center; gap: var(--sp); flex-wrap: wrap; }
     .pill {
-      padding: 5px 10px;
-      border: 1px solid var(--border);
-      border-radius: 999px;
-      background: rgba(15, 23, 42, 0.65);
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
+      height: 30px; padding: 0 10px; border: 1px solid rgba(var(--state-rgb), 0.26);
+      border-radius: 999px; background: rgba(15, 23, 42, 0.72);
+      display: inline-flex; align-items: center; gap: 6px;
+      font-size: 12px; color: var(--muted); white-space: nowrap;
+      transition: border-color 0.4s var(--ease), box-shadow 0.4s var(--ease);
     }
-    .pill b { color: var(--text); font-weight: 600; }
+    .pill b { color: var(--accent-bright); font-weight: 600; min-width: 34px; text-align: right; }
+    .pill.warn { border-color: rgba(245, 158, 11, 0.55); }
+    .pill.warn b { color: var(--warn); }
+    .pill.crit {
+      border-color: rgba(239, 68, 68, 0.8);
+      background: rgba(127, 29, 29, 0.3);
+      animation: pulseCrit 1.4s ease-in-out infinite;
+    }
+    .pill.crit b { color: #fca5a5; }
+    .pill[hidden] { display: none; }
+    .spark { width: 42px; height: 16px; display: block; opacity: 0.9; }
 
+    .controls-group { display: flex; align-items: center; gap: var(--sp); flex-wrap: wrap; }
+
+    /* Stage 6: Controls micro-interactions */
     select, button {
-      font-family: inherit;
-      font-size: 12px;
-      color: var(--text);
-      background: rgba(15, 23, 42, 0.9);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 6px 10px;
-      cursor: pointer;
-      transition: all 0.16s ease;
+      position: relative;
+      overflow: hidden;
+      font-family: inherit; font-size: 12px; height: 32px;
+      color: var(--text); background: rgba(15, 23, 42, 0.9);
+      border: 1px solid rgba(var(--state-rgb), 0.28); border-radius: 8px;
+      padding: 0 10px; cursor: pointer;
+      transition: transform 0.14s var(--ease), border-color 0.3s var(--ease), box-shadow 0.3s var(--ease), background 0.25s var(--ease);
     }
+    button::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background: linear-gradient(110deg, transparent 25%, rgba(255, 255, 255, 0.16) 50%, transparent 75%);
+      transform: translateX(-110%);
+      transition: transform 0.45s var(--ease);
+      pointer-events: none;
+    }
+    button:hover::after { transform: translateX(110%); }
     button:hover, select:hover {
-      border-color: var(--cyan);
-      box-shadow: 0 0 12px rgba(56, 189, 248, 0.25);
+      border-color: var(--state-color);
+      box-shadow: 0 0 12px rgba(var(--state-rgb), 0.28);
     }
+    button:active { transform: scale(0.96); }
     button.active {
-      background: rgba(56, 189, 248, 0.18);
-      border-color: var(--cyan);
-      color: var(--cyan-bright);
+      background: rgba(var(--state-rgb), 0.18);
+      border-color: var(--state-color);
+      color: var(--accent-bright);
     }
+
+    .ripple-el {
+      position: absolute;
+      border-radius: 50%;
+      width: 12px; height: 12px;
+      margin-left: -6px; margin-top: -6px;
+      background: rgba(255, 255, 255, 0.38);
+      pointer-events: none;
+      transform: scale(0);
+      animation: rippleAnim 0.48s ease-out forwards;
+    }
+
+    .wake-btn { display: inline-flex; align-items: center; gap: 7px; }
+    .wake-pill {
+      width: 24px; height: 13px; border-radius: 999px;
+      background: rgba(148, 163, 184, 0.28);
+      position: relative; transition: background 0.25s var(--ease);
+    }
+    .wake-pill::before {
+      content: "";
+      position: absolute; top: 2px; left: 2px;
+      width: 9px; height: 9px; border-radius: 50%;
+      background: #cbd5e1;
+      transition: transform 0.25s var(--ease), background 0.25s var(--ease);
+    }
+    .wake-btn.active .wake-pill { background: rgba(var(--state-rgb), 0.45); box-shadow: 0 0 8px rgba(var(--state-rgb), 0.55); }
+    .wake-btn.active .wake-pill::before { transform: translateX(11px); background: #fff; }
+
+    .flash-accent { animation: accentFlash 0.45s ease-out; }
 
     main {
       display: grid;
-      grid-template-columns: 360px 1fr;
-      gap: 18px;
-      padding: 16px 24px;
+      grid-template-columns: 380px 1fr;
+      gap: calc(var(--sp) * 2);
+      padding: calc(var(--sp) * 2) calc(var(--sp) * 3);
       min-height: 0;
       overflow: hidden;
     }
-    @media (max-width: 900px) {
-      main { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr); }
+    @media (max-width: 960px) {
+      main { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr); overflow-y: auto; }
+      .core-panel { max-height: 460px; }
     }
 
-    .core-panel {
+    /* Stage 3: Panels, traveling border light, and corner brackets */
+    .core-panel, .chat-panel {
+      position: relative;
       background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 18px;
-      padding: 20px;
+      border: 1px solid rgba(var(--state-rgb), 0.28);
+      border-radius: var(--radius);
+      box-shadow: 0 0 28px rgba(var(--state-rgb), 0.1);
+      min-height: 0;
+      transition: border-color 0.6s var(--ease), box-shadow 0.6s var(--ease);
+    }
+    .core-panel::before, .chat-panel::before {
+      content: "";
+      position: absolute;
+      inset: -1px;
+      border-radius: var(--radius);
+      padding: 1px;
+      background: conic-gradient(from var(--border-angle), transparent 72%, rgba(var(--state-rgb), 0.85) 86%, transparent 100%);
+      -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+      -webkit-mask-composite: xor;
+      mask-composite: exclude;
+      pointer-events: none;
+      animation: borderSpin 9s linear infinite;
+      opacity: 0.75;
+    }
+    body[data-effects="low"] .core-panel::before,
+    body[data-effects="low"] .chat-panel::before,
+    body[data-effects="off"] .core-panel::before,
+    body[data-effects="off"] .chat-panel::before { display: none; }
+
+    .corner {
+      position: absolute;
+      width: 12px; height: 12px;
+      border-color: var(--state-color);
+      border-style: solid;
+      pointer-events: none;
+      opacity: 0.85;
+      transition: transform 0.35s var(--ease), border-color 0.6s var(--ease), opacity 0.35s;
+      z-index: 3;
+    }
+    .corner.tl { top: -1px; left: -1px; border-width: 2px 0 0 2px; border-top-left-radius: var(--radius); }
+    .corner.tr { top: -1px; right: -1px; border-width: 2px 2px 0 0; border-top-right-radius: var(--radius); }
+    .corner.bl { bottom: -1px; left: -1px; border-width: 0 0 2px 2px; border-bottom-left-radius: var(--radius); }
+    .corner.br { bottom: -1px; right: -1px; border-width: 0 2px 2px 0; border-bottom-right-radius: var(--radius); }
+    body.booting .corner.tl { transform: translate(-8px, -8px); opacity: 0; }
+    body.booting .corner.tr { transform: translate(8px, -8px); opacity: 0; }
+    body.booting .corner.bl { transform: translate(-8px, 8px); opacity: 0; }
+    body.booting .corner.br { transform: translate(8px, 8px); opacity: 0; }
+
+    .core-panel {
+      padding: calc(var(--sp) * 2);
       display: flex;
       flex-direction: column;
       align-items: center;
-      justify-content: space-between;
-      position: relative;
-      min-height: 0;
-      overflow-y: auto;
+      gap: var(--sp);
+      overflow: hidden;
     }
 
     .orb-wrap {
       position: relative;
-      width: 240px;
-      height: 240px;
+      width: 224px;
+      height: 224px;
       display: grid;
       place-items: center;
-      margin: 8px 0;
       cursor: pointer;
-      background: transparent;
       user-select: none;
+      flex-shrink: 0;
+    }
+    .orb-vignette {
+      position: absolute;
+      inset: 8px;
+      border-radius: 50%;
+      background: radial-gradient(circle, rgba(var(--state-rgb), 0.24) 0%, transparent 70%);
+      pointer-events: none;
+      transition: background 0.6s var(--ease), transform 0.25s var(--ease);
     }
     #arcReactorCanvas {
-      width: 100%;
-      height: 100%;
-      display: block;
-      background: transparent;
-      filter: drop-shadow(0 0 18px rgba(34, 199, 255, 0.35));
-      transition: filter 0.35s ease;
+      width: 100%; height: 100%; display: block;
+      position: relative; z-index: 1;
+      filter: drop-shadow(0 0 18px rgba(var(--state-rgb), 0.35));
+      transition: filter 0.6s var(--ease);
     }
-    body[data-state="EXECUTING"] #arcReactorCanvas {
-      filter: drop-shadow(0 0 22px rgba(255, 157, 50, 0.45));
-    }
-    body[data-state="ERROR"] #arcReactorCanvas {
-      filter: drop-shadow(0 0 24px rgba(255, 48, 48, 0.55));
-    }
+    body[data-state="KILLED"] #arcReactorCanvas { filter: grayscale(1) opacity(0.5); }
+
     .status-label {
-      font-size: 13px;
-      letter-spacing: 0.2em;
-      font-weight: 700;
-      color: #22C7FF;
-      text-transform: uppercase;
-      transition: color 0.3s ease;
+      font-size: 13px; letter-spacing: 0.2em; font-weight: 700;
+      color: var(--state-color); text-transform: uppercase;
+      transition: color 0.6s var(--ease);
     }
-    body[data-state="LISTENING"] .status-label { color: #C8F4FF; }
-    body[data-state="THINKING"] .status-label { color: #22C7FF; }
-    body[data-state="SPEAKING"] .status-label { color: #C8F4FF; }
-    body[data-state="EXECUTING"] .status-label { color: #FF9D32; }
-    body[data-state="ERROR"] .status-label { color: #FF3030; }
     .status-detail {
-      font-size: 12px;
-      color: var(--muted);
-      text-align: center;
-      min-height: 32px;
-      margin-top: 6px;
+      font-size: 12px; color: var(--muted); text-align: center;
+      min-height: 20px; max-width: 100%;
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
     }
 
-    .conn-box {
-      width: 100%;
-      margin-top: 12px;
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-    }
+    .conn-box { width: 100%; display: flex; flex-direction: column; gap: 4px; flex-shrink: 0; }
     .conn-btn {
-      width: 100%;
-      padding: 10px 14px;
-      font-weight: 600;
-      letter-spacing: 0.04em;
-      border-color: rgba(56, 189, 248, 0.45);
-      background: rgba(14, 165, 233, 0.12);
-      color: var(--cyan-bright);
+      width: 100%; height: 34px; font-weight: 600;
+      border-color: rgba(var(--state-rgb), 0.45);
+      background: rgba(var(--state-rgb), 0.12);
+      color: var(--accent-bright);
     }
     .conn-status {
-      font-size: 11px;
-      text-align: center;
-      color: var(--muted);
-      min-height: 16px;
+      font-size: 11px; text-align: center; color: var(--muted);
+      min-height: 15px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
     }
-    .conn-status.ok { color: #34d399; }
+    .conn-status.ok { color: var(--ok); }
     .conn-status.err { color: #f87171; }
+
+    /* Stage 5: UI Action Feed */
     .ui-feed-box {
-      width: 100%;
-      margin-top: 10px;
-      border-top: 1px solid var(--border);
-      padding-top: 8px;
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
+      width: 100%; flex: 1; min-height: 130px;
+      border-top: 1px solid rgba(var(--state-rgb), 0.2);
+      padding-top: var(--sp);
+      display: flex; flex-direction: column; gap: 6px; overflow: hidden;
     }
     .ui-feed-hdr {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      font-size: 11px;
-      color: var(--muted);
-      text-transform: uppercase;
-      letter-spacing: 0.08em;
+      display: flex; justify-content: space-between; align-items: center;
+      font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.08em; flex-shrink: 0;
     }
+    .mini-btn { height: 22px; padding: 0 8px; font-size: 10px; border-radius: 6px; }
     .ui-feed {
-      max-height: 110px;
-      overflow-y: auto;
-      font-size: 11px;
-      display: flex;
-      flex-direction: column;
-      gap: 4px;
+      flex: 1; min-height: 0; overflow-y: auto;
+      display: flex; flex-direction: column; gap: 5px; font-size: 11px; padding-right: 2px;
     }
+    .ui-feed-empty { color: var(--muted); font-size: 11px; text-align: center; padding: 16px 8px; opacity: 0.75; }
     .ui-feed-item {
-      padding: 4px 7px;
-      border-radius: 6px;
-      background: rgba(15, 23, 42, 0.75);
-      border: 1px solid rgba(148, 163, 184, 0.16);
-      color: var(--text);
-      word-break: break-word;
+      position: relative;
+      padding: 6px 8px; border-radius: 8px;
+      background: rgba(15, 23, 42, 0.78);
+      border: 1px solid rgba(148, 163, 184, 0.18);
+      cursor: pointer;
+      animation: feedSlideIn 0.28s var(--ease);
+      overflow: hidden;
     }
-    .ui-feed-item.blocked { border-color: rgba(248, 113, 113, 0.45); color: #fca5a5; }
-    .ui-feed-item.confirmation_required { border-color: rgba(251, 191, 36, 0.5); color: #fde68a; }
+    .ui-feed-item.flash-new { animation: feedSlideIn 0.28s var(--ease), feedFlash 1s ease-out; }
+    .ui-feed-item.success { border-color: rgba(52, 211, 153, 0.28); }
+    .ui-feed-item.failed, .ui-feed-item.blocked { border-color: rgba(248, 113, 113, 0.55); color: #fca5a5; }
+    .ui-feed-item.fail-shake { animation: failShake 0.28s ease-in-out; }
+    .ui-feed-item.running { border-color: rgba(245, 158, 11, 0.55); }
+    .ui-feed-item.running::before {
+      content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 3px;
+      background: linear-gradient(180deg, transparent, #fbbf24, transparent);
+      background-size: 100% 200%;
+      animation: barShimmer 1s linear infinite;
+    }
+    .ui-feed-row { display: grid; grid-template-columns: auto 1fr auto; gap: 6px; align-items: center; }
+    .ui-feed-ts { color: var(--muted); font-size: 10px; display: inline-flex; align-items: center; gap: 4px; }
+    .ui-feed-summary { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .ui-feed-dur { color: var(--muted); font-size: 10px; }
+    .ui-feed-detail-wrap {
+      display: grid;
+      grid-template-rows: 0fr;
+      transition: grid-template-rows 0.24s var(--ease);
+    }
+    .ui-feed-item.expanded .ui-feed-detail-wrap { grid-template-rows: 1fr; }
+    .ui-feed-detail {
+      overflow: hidden;
+      font-family: Consolas, monospace; font-size: 10px; color: var(--muted);
+      white-space: pre-wrap; word-break: break-word;
+    }
+    .ui-feed-item.expanded .ui-feed-detail {
+      margin-top: 6px; padding-top: 6px;
+      border-top: 1px dashed rgba(148, 163, 184, 0.22);
+    }
+    .svg-check path {
+      stroke-dasharray: 24;
+      stroke-dashoffset: 24;
+      animation: drawStroke 0.35s var(--ease) forwards;
+    }
+    .spin-icon { display: inline-block; animation: spin360 1s linear infinite; }
+
+    /* Stage 4: Chat Panel */
+    .chat-panel { display: flex; flex-direction: column; overflow: hidden; }
+    .acting-banner {
+      display: none; align-items: center; justify-content: space-between;
+      padding: 8px 16px; background: rgba(59, 130, 246, 0.16);
+      border-bottom: 1px solid rgba(59, 130, 246, 0.45);
+      color: #bfdbfe; font-size: 12px; font-weight: 600; letter-spacing: 0.04em;
+    }
+    .acting-banner.show { display: flex; }
+
     .approval-card {
-      margin: 6px 20px 0;
-      padding: 10px 14px;
-      border-radius: 12px;
-      background: rgba(245, 158, 11, 0.12);
-      border: 1px solid rgba(251, 191, 36, 0.55);
-      display: none;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      font-size: 13px;
+      margin: 10px 16px 0; padding: 10px 14px; border-radius: 12px;
+      background: rgba(245, 158, 11, 0.14); border: 1px solid rgba(251, 191, 36, 0.55);
+      display: none; align-items: center; justify-content: space-between; gap: 10px; font-size: 13px;
     }
     .approval-card.show { display: flex; }
     .approval-btns { display: flex; gap: 8px; flex-shrink: 0; }
-    .btn-approve { background: rgba(16, 185, 129, 0.22); border-color: #34d399; color: #a7f3d0; }
-    .btn-deny { background: rgba(239, 68, 68, 0.2); border-color: #f87171; color: #fecaca; }
+    .btn-approve { background: rgba(16, 185, 129, 0.22); border-color: var(--ok); color: #a7f3d0; }
+    .btn-deny { background: rgba(239, 68, 68, 0.22); border-color: #f87171; color: #fecaca; }
 
-    .chat-panel {
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 18px;
-      display: flex;
-      flex-direction: column;
-      min-height: 0;
-      overflow: hidden;
-    }
     .chat-log {
-      flex: 1;
-      min-height: 0;
-      overflow-y: auto;
-      padding: 20px;
-      display: flex;
-      flex-direction: column;
-      gap: 12px;
+      flex: 1; min-height: 0; overflow-y: auto;
+      padding: calc(var(--sp) * 2.5); display: flex; flex-direction: column; gap: 12px;
     }
+
+    .empty-state {
+      margin: auto; max-width: 560px; text-align: center;
+      display: flex; flex-direction: column; gap: 14px; align-items: center; color: var(--muted);
+    }
+    .empty-state h3 { color: var(--accent-bright); font-size: 15px; letter-spacing: 0.08em; font-weight: 600; }
+    .chips { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
+    .chip-btn {
+      height: auto; padding: 7px 12px; border-radius: 999px; font-size: 12px;
+      background: rgba(var(--state-rgb), 0.1); border-color: rgba(var(--state-rgb), 0.32);
+      color: var(--accent-bright);
+    }
+
     .msg {
-      max-width: 82%;
-      padding: 12px 15px;
-      border-radius: 14px;
-      line-height: 1.5;
-      font-size: 14px;
-      white-space: pre-wrap;
+      position: relative; max-width: 82%; padding: 12px 15px; border-radius: 14px;
+      line-height: 1.5; font-size: 14px; word-break: break-word;
+      animation: msgEnter 0.26s var(--ease);
+      transition: transform 0.18s var(--ease), border-color 0.2s var(--ease), box-shadow 0.2s var(--ease);
     }
+    .msg:hover { transform: translateY(-2px); box-shadow: 0 6px 20px rgba(var(--state-rgb), 0.14); }
     .msg.user {
       align-self: flex-end;
-      background: rgba(56, 189, 248, 0.16);
-      border: 1px solid rgba(56, 189, 248, 0.38);
+      background: rgba(var(--accent-rgb), 0.16);
+      border: 1px solid rgba(var(--accent-rgb), 0.38);
+      white-space: pre-wrap;
+      animation: msgEnter 0.26s var(--ease), userSendGlow 0.55s ease-out;
     }
     .msg.jarvis {
       align-self: flex-start;
-      background: rgba(15, 23, 42, 0.88);
+      background: rgba(15, 23, 42, 0.9);
       border: 1px solid rgba(148, 163, 184, 0.22);
+      padding-right: 46px;
     }
-    .msg .meta {
-      margin-top: 6px;
-      font-size: 11px;
-      color: var(--muted);
+    .msg-body pre {
+      margin: 8px 0; padding: 8px 10px; border-radius: 8px;
+      background: rgba(2, 6, 15, 0.9); border: 1px solid rgba(148, 163, 184, 0.2);
+      overflow-x: auto; font-family: Consolas, monospace; font-size: 12px;
     }
+    .msg-body code {
+      font-family: Consolas, monospace; font-size: 12px;
+      background: rgba(2, 6, 15, 0.75); padding: 1px 5px; border-radius: 4px;
+    }
+    .msg-body ul { margin: 6px 0 6px 18px; }
+    .msg .meta { margin-top: 6px; font-size: 11px; color: var(--muted); }
+    .tw-cursor {
+      display: inline-block; width: 7px; height: 14px; margin-left: 3px;
+      background: var(--state-color); vertical-align: middle;
+      animation: pulseSoft 0.75s infinite;
+    }
+    .copy-btn {
+      position: absolute; top: 8px; right: 8px; height: 22px; padding: 0 7px;
+      font-size: 10px; opacity: 0; transition: opacity 0.15s ease;
+    }
+    .msg.jarvis:hover .copy-btn, .copy-btn:focus { opacity: 1; }
+
     .msg.thinking-bubble {
-      display: inline-flex;
-      align-items: center;
-      gap: 10px;
-      border-color: rgba(245, 158, 11, 0.4);
-      background: linear-gradient(90deg, rgba(15, 23, 42, 0.92), rgba(245, 158, 11, 0.08), rgba(15, 23, 42, 0.92));
+      display: inline-flex; align-items: center; gap: 10px;
+      border-color: rgba(245, 158, 11, 0.45);
+      background: linear-gradient(90deg, rgba(15, 23, 42, 0.92), rgba(245, 158, 11, 0.12), rgba(15, 23, 42, 0.92));
       background-size: 200% 100%;
-      animation: shimmer 1.8s linear infinite;
-      color: #fde68a;
+      animation: shimmer 1.6s linear infinite;
+      color: #fde68a; padding-right: 16px;
     }
-    .thinking-dots {
-      display: inline-flex;
-      gap: 5px;
-      align-items: center;
-    }
+    .thinking-dots { display: inline-flex; gap: 5px; align-items: center; }
     .thinking-dots span {
-      width: 7px;
-      height: 7px;
-      border-radius: 50%;
-      background: #fbbf24;
-      box-shadow: 0 0 8px rgba(251, 191, 36, 0.8);
+      width: 7px; height: 7px; border-radius: 50%; background: #fbbf24;
       animation: bounceDot 1.1s ease-in-out infinite;
     }
     .thinking-dots span:nth-child(2) { animation-delay: 0.16s; }
     .thinking-dots span:nth-child(3) { animation-delay: 0.32s; }
+
+    .jump-btn {
+      position: absolute; bottom: 14px; right: 20px; display: none;
+      background: var(--panel-strong); border-color: var(--state-color);
+      color: var(--accent-bright); box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
+    }
+    .jump-btn.show { display: inline-flex; align-items: center; }
+
+    footer {
+      padding: calc(var(--sp) * 1.5) calc(var(--sp) * 3);
+      border-top: 1px solid rgba(var(--state-rgb), 0.24);
+      background: rgba(3, 8, 18, 0.9);
+      display: flex; gap: 10px; align-items: center;
+      transition: border-color 0.6s var(--ease);
+    }
+    .btn-kill {
+      background: #dc2626; border-color: #f87171; color: #fff;
+      font-weight: 700; letter-spacing: 0.05em; height: 40px; padding: 0 14px; flex-shrink: 0;
+    }
+    body:not(.killed) .btn-kill { animation: killArmedPulse 2.6s ease-in-out infinite; }
+    .btn-kill:hover { background: #b91c1c; box-shadow: 0 0 18px rgba(239, 68, 68, 0.65); }
+
+    .btn-stop {
+      height: 40px; padding: 0 14px; border-color: rgba(245, 158, 11, 0.55);
+      color: #fde68a; background: rgba(245, 158, 11, 0.12); flex-shrink: 0;
+    }
+    #micBtn { height: 40px; padding: 0 12px; flex-shrink: 0; }
+    #micBtn.recording { border-color: var(--state-color); box-shadow: 0 0 14px rgba(var(--state-rgb), 0.5); animation: pulseCrit 1.2s infinite; }
+
+    .input-wrap {
+      position: relative;
+      flex: 1;
+      display: flex;
+      min-width: 120px;
+    }
+    input[type="text"] {
+      width: 100%; height: 40px;
+      background: rgba(15, 23, 42, 0.92);
+      border: 1px solid rgba(var(--state-rgb), 0.28);
+      border-radius: 10px; padding: 0 14px;
+      color: var(--text); caret-color: var(--state-color);
+      font-size: 14px; outline: none;
+      transition: border-color 0.25s var(--ease), box-shadow 0.25s var(--ease);
+    }
+    input[type="text"]:focus {
+      border-color: var(--state-color);
+      box-shadow: 0 0 14px rgba(var(--state-rgb), 0.32);
+    }
+    .btn-primary {
+      height: 40px;
+      background: linear-gradient(135deg, #0284c7, var(--accent));
+      border: none; color: #fff; font-weight: 600; padding: 0 18px; border-radius: 10px; flex-shrink: 0;
+    }
+    .btn-primary.ready { animation: execGlow 2s ease-in-out infinite; }
+
+    /* Stage 6: Top-right toasts with countdown bar */
+    .toast-wrap {
+      position: fixed; top: 72px; right: 24px;
+      display: flex; flex-direction: column; gap: 8px;
+      z-index: 30; pointer-events: none;
+    }
+    .toast {
+      position: relative; overflow: hidden;
+      padding: 9px 14px 11px; border-radius: 10px;
+      background: var(--panel-strong); border: 1px solid rgba(var(--state-rgb), 0.35);
+      font-size: 12px; color: var(--text);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+      animation: toastIn 0.25s var(--ease);
+    }
+    .toast::after {
+      content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 2px;
+      background: var(--state-color);
+      transform-origin: left;
+      animation: toastBar 3.4s linear forwards;
+    }
+
+    .fps-debug {
+      position: fixed; bottom: 8px; left: 8px; z-index: 40;
+      font-family: Consolas, monospace; font-size: 10px;
+      padding: 2px 6px; border-radius: 4px;
+      background: rgba(0, 0, 0, 0.72); color: #34d399;
+      border: 1px solid rgba(52, 211, 153, 0.35);
+      display: none; pointer-events: none;
+    }
+
+    body.effects-off *, body.effects-off *::before, body.effects-off *::after {
+      animation: none !important;
+      transition: none !important;
+    }
+
+    @keyframes scanSweep {
+      0% { transform: translateY(-130px); }
+      100% { transform: translateY(110vh); }
+    }
+    @keyframes borderSpin {
+      to { --border-angle: 360deg; }
+    }
+    @keyframes msgEnter {
+      from { opacity: 0; transform: translateY(12px); filter: blur(4px); }
+      to { opacity: 1; transform: translateY(0); filter: blur(0); }
+    }
+    @keyframes userSendGlow {
+      0% { box-shadow: 0 0 22px rgba(var(--accent-rgb), 0.75); }
+      100% { box-shadow: none; }
+    }
+    @keyframes feedSlideIn {
+      from { opacity: 0; transform: translateX(16px); }
+      to { opacity: 1; transform: translateX(0); }
+    }
+    @keyframes feedFlash {
+      0% { background: rgba(var(--state-rgb), 0.28); }
+      100% { background: rgba(15, 23, 42, 0.78); }
+    }
+    @keyframes failShake {
+      0%, 100% { transform: translateX(0); }
+      25% { transform: translateX(-4px); }
+      75% { transform: translateX(4px); }
+    }
+    @keyframes drawStroke {
+      to { stroke-dashoffset: 0; }
+    }
+    @keyframes barShimmer {
+      0% { background-position: 0 200%; }
+      100% { background-position: 0 -200%; }
+    }
+    @keyframes spin360 { to { transform: rotate(360deg); } }
     @keyframes bounceDot {
       0%, 80%, 100% { transform: translateY(0) scale(0.8); opacity: 0.45; }
       40% { transform: translateY(-5px) scale(1.15); opacity: 1; }
@@ -319,60 +673,104 @@
       0% { background-position: 200% 0; }
       100% { background-position: -200% 0; }
     }
-
-    footer {
-      padding: 14px 24px;
-      border-top: 1px solid var(--border);
-      background: rgba(3, 8, 18, 0.88);
-      display: flex;
-      gap: 10px;
-      align-items: center;
+    @keyframes pulseSoft { 0%, 100% { opacity: 1; } 50% { opacity: 0.4; } }
+    @keyframes pulseCrit {
+      0%, 100% { box-shadow: 0 0 0 rgba(239, 68, 68, 0.2); }
+      50% { box-shadow: 0 0 14px rgba(239, 68, 68, 0.65); }
     }
-    input[type="text"] {
-      flex: 1;
-      background: rgba(15, 23, 42, 0.9);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 11px 14px;
-      color: var(--text);
-      font-size: 14px;
-      outline: none;
+    @keyframes killArmedPulse {
+      0%, 100% { box-shadow: 0 0 0 rgba(239, 68, 68, 0.15); }
+      50% { box-shadow: 0 0 14px rgba(239, 68, 68, 0.45); }
     }
-    input[type="text"]:focus {
-      border-color: var(--cyan);
-      box-shadow: 0 0 12px rgba(56, 189, 248, 0.25);
+    @keyframes execGlow {
+      0%, 100% { box-shadow: 0 0 8px rgba(var(--accent-rgb), 0.35); }
+      50% { box-shadow: 0 0 20px rgba(var(--accent-rgb), 0.78); }
     }
-    .btn-primary {
-      background: linear-gradient(135deg, #0284c7, #0ea5e9);
-      border: none;
-      color: #fff;
-      font-weight: 600;
-      padding: 11px 18px;
-      border-radius: 10px;
+    @keyframes killFlash {
+      0% { opacity: 1; }
+      100% { opacity: 0; }
+    }
+    @keyframes screenShake {
+      0%, 100% { transform: translate(0, 0); }
+      25% { transform: translate(-4px, 2px); }
+      50% { transform: translate(4px, -2px); }
+      75% { transform: translate(-3px, -2px); }
+    }
+    @keyframes rippleAnim {
+      to { transform: scale(18); opacity: 0; }
+    }
+    @keyframes toastIn {
+      from { opacity: 0; transform: translateX(20px); }
+      to { opacity: 1; transform: translateX(0); }
+    }
+    @keyframes toastBar {
+      from { transform: scaleX(1); }
+      to { transform: scaleX(0); }
+    }
+    @keyframes accentFlash {
+      0% { box-shadow: 0 0 16px rgba(var(--state-rgb), 0.85); }
+      100% { box-shadow: none; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+      }
     }
   </style>
 </head>
-<body data-state="IDLE">
-  <header>
-    <div class="brand">
-      <span class="dot"></span>
-      J.A.R.V.I.S. // HUD
+<body data-state="IDLE" data-theme="cyan" data-effects="high">
+  <canvas id="bgCanvas"></canvas>
+  <div class="scanline-sweep"></div>
+  <div class="kill-flash-overlay" id="killFlash"></div>
+  <div class="fps-debug" id="fpsDebug">FPS --</div>
+
+  <header class="boot-item">
+    <div class="brand-group">
+      <div class="brand">
+        <span class="conn-dot" id="connDot" title="WebSocket disconnected"></span>
+        J.A.R.V.I.S. // HUD
+      </div>
+      <div class="pc-chip" id="pcChip">
+        <span id="pcChipText">PC CONTROL: ARMED</span>
+        <button class="pc-rearm-inline" id="rearmHeaderBtn" onclick="sendAction('rearm_ui')">Re-arm</button>
+      </div>
     </div>
-    <div class="telemetry">
-      <span class="pill">CPU <b id="cpu">--%</b></span>
-      <span class="pill">RAM <b id="ram">--%</b></span>
-      <span class="pill">BAT <b id="bat">--</b></span>
+
+    <div class="stats-group" id="statsGroup">
+      <span class="pill" id="pillCpu">CPU <b id="cpu">--%</b><canvas class="spark" id="sparkCpu" width="42" height="16"></canvas></span>
+      <span class="pill" id="pillRam">RAM <b id="ram">--%</b><canvas class="spark" id="sparkRam" width="42" height="16"></canvas></span>
+      <span class="pill" id="pillGpu" hidden>GPU <b id="gpu">--%</b></span>
+      <span class="pill" id="pillBat">BAT <b id="bat">--</b></span>
+      <span class="pill" id="pillLat" hidden>LAT <b id="lat">--</b></span>
+    </div>
+
+    <div class="controls-group">
       <select id="modelSelect" title="Antigravity Model"></select>
       <select id="voiceSelect" title="Jarvis Voice"></select>
-      <button id="wakeToggle" class="active">Wake Word: ON</button>
+      <button id="wakeToggle" class="wake-btn active"><span class="wake-pill"></span><span id="wakeLbl">Wake: ON</span></button>
+      <select id="effectsSelect" title="Animation Effects Quality">
+        <option value="high">Effects: High</option>
+        <option value="medium">Effects: Medium</option>
+        <option value="low">Effects: Low</option>
+        <option value="off">Effects: Off</option>
+      </select>
+      <select id="themeSelect" title="HUD Theme">
+        <option value="cyan">Theme: Cyan</option>
+        <option value="gold">Theme: Gold</option>
+        <option value="red">Theme: Red-Alert</option>
+      </select>
       <button id="resetBtn">New Session</button>
     </div>
   </header>
 
   <main>
-    <section class="core-panel">
+    <section class="core-panel boot-item">
+      <span class="corner tl"></span><span class="corner tr"></span><span class="corner bl"></span><span class="corner br"></span>
       <div class="status-label" id="stateLabel">IDLE</div>
       <div class="orb-wrap" id="orbTrigger" title="Click to Speak (Push-to-Talk)">
+        <div class="orb-vignette" id="orbVignette"></div>
         <canvas id="arcReactorCanvas" aria-label="J.A.R.V.I.S. Arc Reactor"></canvas>
       </div>
       <div class="status-detail" id="stateDetail">Connecting to Jarvis core...</div>
@@ -384,14 +782,21 @@
 
       <div class="ui-feed-box">
         <div class="ui-feed-hdr">
-          <span>UI Action Feed</span>
-          <button id="rearmBtn" style="display:none; padding:2px 8px; font-size:10px; border-color:#fbbf24; color:#fde68a;" onclick="sendAction('rearm_ui')">Re-arm UI</button>
+          <span>UI Action Feed (<span id="feedCount">0</span>)</span>
+          <button class="mini-btn" onclick="clearFeed()">Clear</button>
         </div>
-        <div class="ui-feed" id="uiFeed"></div>
+        <div class="ui-feed" id="uiFeed">
+          <div class="ui-feed-empty" id="uiFeedEmpty">No tool activity yet.</div>
+        </div>
       </div>
     </section>
 
-    <section class="chat-panel">
+    <section class="chat-panel boot-item">
+      <span class="corner tl"></span><span class="corner tr"></span><span class="corner bl"></span><span class="corner br"></span>
+      <div class="acting-banner" id="actingBanner">
+        <span id="actingBannerText">ACTING ON PC — Jarvis is controlling mouse/keyboard</span>
+        <button class="mini-btn btn-deny" onclick="triggerKill()">KILL (Ctrl+Shift+K)</button>
+      </div>
       <div class="approval-card" id="approvalCard">
         <span id="approvalSummary">Approval required</span>
         <div class="approval-btns">
@@ -400,376 +805,239 @@
         </div>
       </div>
       <div class="chat-log" id="chatLog"></div>
+      <button class="jump-btn" id="jumpLatestBtn" onclick="jumpToLatest()">↓ Jump to latest</button>
     </section>
   </main>
 
-  <footer>
-    <button id="micBtn">🎙 Talk</button>
-    <input id="cmdInput" type="text" placeholder="Type a command for Jarvis (or say 'Hey Jarvis')..." autocomplete="off" />
-    <button id="stopBtn" title="Cancel active task or speech" style="border-color: rgba(248, 113, 113, 0.45); color: #fca5a5;">Stop</button>
-    <button id="killUiBtn" title="Disarm all UI control until Re-arm" onclick="sendAction('kill_ui')" style="border-color: rgba(239, 68, 68, 0.7); background: rgba(127, 29, 29, 0.35); color: #fecaca;">KILL UI</button>
+  <footer class="boot-item">
+    <button id="killUiBtn" class="btn-kill" title="Emergency Kill Switch: disarm all PC/UI control immediately (Ctrl+Shift+K)" onclick="triggerKill()">⛔ KILL</button>
+    <button id="micBtn" title="Trigger microphone">🎙 Talk</button>
+    <div class="input-wrap">
+      <input id="cmdInput" type="text" placeholder="Type a command for Jarvis (press / to focus)..." autocomplete="off" />
+    </div>
+    <button id="stopBtn" class="btn-stop" title="Stop / cancel active task or speech (Esc)">Stop</button>
     <button id="sendBtn" class="btn-primary">Execute</button>
   </footer>
 
+  <div class="toast-wrap" id="toastWrap"></div>
+
   <script>
-    const ws = new WebSocket(`ws://${location.host}/ws`);
+    const params = new URLSearchParams(location.search);
+    const isDemo = params.get('demo') === '1';
+    const isDebug = params.get('debug') === '1';
+    const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
     const chatLog = document.getElementById('chatLog');
     const cmdInput = document.getElementById('cmdInput');
     const modelSelect = document.getElementById('modelSelect');
     const voiceSelect = document.getElementById('voiceSelect');
     const wakeToggle = document.getElementById('wakeToggle');
-    const orbTrigger = document.getElementById('orbTrigger');
+    const themeSelect = document.getElementById('themeSelect');
+    const effectsSelect = document.getElementById('effectsSelect');
+    const bgCanvas = document.getElementById('bgCanvas');
+    const bgCtx = bgCanvas.getContext('2d');
     const reactorCanvas = document.getElementById('arcReactorCanvas');
     const ctx = reactorCanvas.getContext('2d');
+    const connDot = document.getElementById('connDot');
+    const jumpLatestBtn = document.getElementById('jumpLatestBtn');
+    const fpsDebugEl = document.getElementById('fpsDebug');
+    if (isDebug) fpsDebugEl.style.display = 'block';
+
+    let ws = null;
+    let reconnectAttempt = 0;
+    let reconnectTimer = null;
+    let pingTimer = null;
     let streamingEl = null;
     let thinkingEl = null;
     let wakeEnabled = true;
-    const seenMessageIds = new Set();
-    let lastSubmitText = '';
-    let lastSubmitAt = 0;
+    let uiDisabled = false;
+    let userScrolledUp = false;
+    let activeToolName = '';
+    let activeToolTyped = '';
+    let toolTypeTimer = null;
+    let errorTimer = null;
     let rafId = null;
+    let lastUserActivity = performance.now();
+    let idleLowPower = false;
+    const seenMessageIds = new Set();
+    const feedItems = new Map();
+    const SUGGESTIONS = [
+      'Open YouTube and play music',
+      "What's on my screen?",
+      'Open VS Code',
+      'Set a 10 minute timer',
+      'System status',
+    ];
 
-    // Web Audio API AnalyserNode bridge (for browser audio sources + gesture-safe resume)
-    let audioCtx = null;
-    let analyserNode = null;
-    let analyserData = null;
-    const connectedSources = new WeakMap();
-
-    function ensureAudioAnalyser() {
-      const AudioCtx = window.AudioContext || window.webkitAudioContext;
-      if (!AudioCtx) return null;
-      if (!audioCtx) {
-        audioCtx = new AudioCtx();
-        analyserNode = audioCtx.createAnalyser();
-        analyserNode.fftSize = 128;
-        analyserNode.smoothingTimeConstant = 0.78;
-        analyserData = new Uint8Array(analyserNode.frequencyBinCount);
+    // Stage 1: Effects quality selector & localStorage
+    let effectsMode = localStorage.getItem('jarvis_hud_effects') || (reducedMotion ? 'low' : 'high');
+    function applyEffectsMode(mode, silent = false) {
+      effectsMode = mode;
+      document.body.dataset.effects = mode;
+      document.body.classList.toggle('effects-off', mode === 'off');
+      effectsSelect.value = mode;
+      localStorage.setItem('jarvis_hud_effects', mode);
+      if (mode === 'off') {
+        if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
+        drawStaticFrame();
+      } else if (!rafId && document.visibilityState === 'visible') {
+        lastFrameTs = performance.now();
+        rafId = requestAnimationFrame(sharedAnimationLoop);
       }
-      if (audioCtx.state === 'suspended') {
-        audioCtx.resume().catch(() => {});
-      }
-      return analyserNode;
+      if (!silent) showToast(`Effects: ${mode.toUpperCase()}`);
     }
+    effectsSelect.onchange = () => applyEffectsMode(effectsSelect.value);
 
-    function connectJarvisAudioSource(sourceOrElement) {
-      const analyser = ensureAudioAnalyser();
-      if (!analyser || !audioCtx || !sourceOrElement) return;
-      if (connectedSources.has(sourceOrElement)) return;
-      let node = null;
-      if (sourceOrElement instanceof MediaStream) {
-        node = audioCtx.createMediaStreamSource(sourceOrElement);
-      } else if (typeof HTMLMediaElement !== 'undefined' && sourceOrElement instanceof HTMLMediaElement) {
-        node = audioCtx.createMediaElementSource(sourceOrElement);
-        node.connect(audioCtx.destination);
-      }
-      if (node) {
-        node.connect(analyser);
-        connectedSources.set(sourceOrElement, node);
-      }
-    }
-    window.connectJarvisAudioSource = connectJarvisAudioSource;
-
-    ['click', 'keydown', 'pointerdown'].forEach((evt) => {
-      window.addEventListener(evt, () => {
-        if (audioCtx && audioCtx.state === 'suspended') {
-          audioCtx.resume().catch(() => {});
-        }
-      }, { passive: true });
-    });
-
-    window.addEventListener('beforeunload', () => {
-      if (rafId !== null) cancelAnimationFrame(rafId);
-      if (audioCtx && audioCtx.state !== 'closed') {
-        audioCtx.close().catch(() => {});
-      }
-    });
-
-    // ------------------------------------------------------------------
-    // J.A.R.V.I.S. 6-State Holographic Arc Reactor Engine (60 FPS Canvas)
-    // ------------------------------------------------------------------
-    const ORB_PROFILES = {
-      idle:      { r: 34,  g: 199, b: 255, secR: 8,   secG: 121, secB: 255, speed: 0.55, coreScale: 1.00, wave: 0.00, scan: 0.00, pSpeed: 0.45, glow: 0.72 },
-      listening: { r: 34,  g: 199, b: 255, secR: 200, secG: 244, secB: 255, speed: 1.35, coreScale: 1.12, wave: 0.75, scan: 0.00, pSpeed: 0.90, glow: 0.95 },
-      thinking:  { r: 34,  g: 199, b: 255, secR: 200, secG: 244, secB: 255, speed: 2.80, coreScale: 1.16, wave: 0.15, scan: 0.65, pSpeed: 1.95, glow: 1.05 },
-      speaking:  { r: 34,  g: 199, b: 255, secR: 200, secG: 244, secB: 255, speed: 1.65, coreScale: 1.14, wave: 1.00, scan: 0.10, pSpeed: 1.25, glow: 1.05 },
-      executing: { r: 255, g: 157, b: 50,  secR: 34,  secG: 199, secB: 255, speed: 3.60, coreScale: 1.10, wave: 0.25, scan: 1.00, pSpeed: 2.50, glow: 1.10 },
-      error:     { r: 255, g: 48,  b: 48,  secR: 255, secG: 120, secB: 120, speed: 1.10, coreScale: 1.04, wave: 0.00, scan: 0.35, pSpeed: 0.80, glow: 1.15 },
+    // Theme persistence
+    const savedTheme = localStorage.getItem('jarvis_hud_theme') || 'cyan';
+    document.body.dataset.theme = savedTheme;
+    themeSelect.value = savedTheme;
+    themeSelect.onchange = () => {
+      document.body.dataset.theme = themeSelect.value;
+      localStorage.setItem('jarvis_hud_theme', themeSelect.value);
     };
 
-    let currentOrbState = 'idle';
-    let targetProfile = { ...ORB_PROFILES.idle };
-    const anim = { ...ORB_PROFILES.idle, angle1: 0, angle2: 0, angle3: 0, scanAngle: 0, audioLevel: 0, targetAudio: 0 };
-    const particles = Array.from({ length: 26 }, (_, i) => ({
-      angle: (Math.PI * 2 * i) / 26,
-      radius: 0.28 + (i % 5) * 0.13,
-      size: 1.2 + (i % 3) * 0.6,
-      phase: i * 0.7,
-    }));
-    const waveBins = new Float32Array(48);
-    const targetFreqBins = new Float32Array(24);
-    const smoothFreqBins = new Float32Array(24);
-    const energyWaves = [];
-    let lastWaveSpawn = 0;
+    // Button click ripple
+    document.addEventListener('click', (e) => {
+      const btn = e.target.closest('button');
+      if (!btn || effectsMode === 'off') return;
+      const r = btn.getBoundingClientRect();
+      const rip = document.createElement('span');
+      rip.className = 'ripple-el';
+      rip.style.left = `${e.clientX - r.left}px`;
+      rip.style.top = `${e.clientY - r.top}px`;
+      btn.appendChild(rip);
+      setTimeout(() => rip.remove(), 500);
+    });
 
-    function setOrbState(state) {
-      const normalized = String(state || 'idle').trim().toLowerCase();
-      const key = ORB_PROFILES[normalized] ? normalized : 'idle';
-      currentOrbState = key;
-      targetProfile = ORB_PROFILES[key];
-      document.body.dataset.state = key.toUpperCase();
-      document.getElementById('stateLabel').textContent = key.toUpperCase();
+    // Execute glow when input has text
+    cmdInput.addEventListener('input', () => {
+      document.getElementById('sendBtn').classList.toggle('ready', cmdInput.value.trim().length > 0);
+    });
+
+    function markActivity() {
+      lastUserActivity = performance.now();
+      idleLowPower = false;
     }
-    window.setOrbState = setOrbState;
+    ['mousemove', 'keydown', 'mousedown', 'touchstart'].forEach((ev) => {
+      window.addEventListener(ev, markActivity, { passive: true });
+    });
 
-    function resizeReactorCanvas() {
-      const rect = orbTrigger.getBoundingClientRect();
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const size = Math.max(180, Math.round(Math.min(rect.width || 240, rect.height || 240)));
-      reactorCanvas.width = size * dpr;
-      reactorCanvas.height = size * dpr;
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    // Mouse parallax for orb & background
+    const mouse = { nx: 0, ny: 0, tx: 0, ty: 0 };
+    window.addEventListener('mousemove', (e) => {
+      mouse.tx = (e.clientX / Math.max(1, window.innerWidth) - 0.5) * 2;
+      mouse.ty = (e.clientY / Math.max(1, window.innerHeight) - 0.5) * 2;
+    }, { passive: true });
+
+    function showToast(text) {
+      const wrap = document.getElementById('toastWrap');
+      const t = document.createElement('div');
+      t.className = 'toast';
+      t.textContent = text;
+      wrap.appendChild(t);
+      setTimeout(() => t.remove(), 3500);
     }
-    window.addEventListener('resize', resizeReactorCanvas);
-    resizeReactorCanvas();
 
-    function lerp(a, b, t) { return a + (b - a) * t; }
-    function rgba(r, g, b, a) { return `rgba(${Math.round(r)}, ${Math.round(g)}, ${Math.round(b)}, ${a.toFixed(3)})`; }
+    function flashEl(el) {
+      if (!el || effectsMode === 'off') return;
+      el.classList.remove('flash-accent');
+      void el.offsetWidth;
+      el.classList.add('flash-accent');
+    }
 
-    let lastTs = performance.now();
-    function renderArcReactor(now) {
-      const dt = Math.min(0.05, (now - lastTs) / 1000);
-      lastTs = now;
-      const t = now * 0.001;
-      const k = 1 - Math.exp(-dt * 7.5);
+    function setConnStatus(mode) {
+      connDot.className = 'conn-dot ' + (mode === 'connected' ? 'connected' : mode === 'reconnecting' ? 'reconnecting' : '');
+      connDot.title = `WebSocket ${mode}`;
+    }
 
-      anim.r = lerp(anim.r, targetProfile.r, k);
-      anim.g = lerp(anim.g, targetProfile.g, k);
-      anim.b = lerp(anim.b, targetProfile.b, k);
-      anim.secR = lerp(anim.secR, targetProfile.secR, k);
-      anim.secG = lerp(anim.secG, targetProfile.secG, k);
-      anim.secB = lerp(anim.secB, targetProfile.secB, k);
-      anim.speed = lerp(anim.speed, targetProfile.speed, k);
-      anim.coreScale = lerp(anim.coreScale, targetProfile.coreScale, k);
-      anim.wave = lerp(anim.wave, targetProfile.wave, k);
-      anim.scan = lerp(anim.scan, targetProfile.scan, k);
-      anim.pSpeed = lerp(anim.pSpeed, targetProfile.pSpeed, k);
-      anim.glow = lerp(anim.glow, targetProfile.glow, k);
+    // Safe Markdown formatter
+    function escapeHtml(s) {
+      return String(s || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
 
-      // Pull live frequency data if a browser audio source is attached to AnalyserNode
-      if (analyserNode && analyserData && audioCtx && audioCtx.state === 'running' && connectedSources.size > 0) {
-        analyserNode.getByteFrequencyData(analyserData);
-        let sum = 0;
-        const step = Math.max(1, Math.floor(analyserData.length / 24));
-        for (let i = 0; i < 24; i++) {
-          const v = (analyserData[Math.min(analyserData.length - 1, i * step)] || 0) / 255;
-          targetFreqBins[i] = v;
-          sum += v;
-        }
-        const avg = sum / 24;
-        if (avg > anim.targetAudio) anim.targetAudio = Math.min(1, avg * 1.4);
-      }
-
-      anim.audioLevel = lerp(anim.audioLevel, anim.targetAudio, 0.28);
-      anim.targetAudio *= 0.88;
-      for (let i = 0; i < 24; i++) {
-        smoothFreqBins[i] = lerp(smoothFreqBins[i], targetFreqBins[i], 0.34);
-        targetFreqBins[i] *= 0.88;
-      }
-
-      anim.angle1 += dt * anim.speed * 0.65;
-      anim.angle2 -= dt * anim.speed * 1.15;
-      anim.angle3 += dt * anim.speed * 1.85;
-      anim.scanAngle += dt * (anim.scan > 0.5 ? 3.4 : 1.6);
-
-      const size = reactorCanvas.clientWidth || 240;
-      const cx = size / 2;
-      const cy = size / 2;
-      const maxR = size * 0.46;
-      ctx.clearRect(0, 0, size, size);
-
-      const primary = (a) => rgba(anim.r, anim.g, anim.b, a);
-      const secondary = (a) => rgba(anim.secR, anim.secG, anim.secB, a);
-      const errFlash = currentOrbState === 'error' ? (0.55 + 0.45 * Math.sin(t * 9.0)) : 1.0;
-
-      // 1. Ambient holographic bloom
-      const breath = 1 + 0.045 * Math.sin(t * 2.4) + anim.audioLevel * 0.16;
-      const bloomGrad = ctx.createRadialGradient(cx, cy, maxR * 0.05, cx, cy, maxR * 1.04);
-      bloomGrad.addColorStop(0, rgba(200, 244, 255, 0.35 * anim.glow * errFlash));
-      bloomGrad.addColorStop(0.42, primary(0.24 * anim.glow * errFlash));
-      bloomGrad.addColorStop(1, primary(0));
-      ctx.fillStyle = bloomGrad;
-      ctx.beginPath();
-      ctx.arc(cx, cy, maxR * 1.04, 0, Math.PI * 2);
-      ctx.fill();
-
-      // 2. Radar / Computational scanning sweep (THINKING, EXECUTING, ERROR)
-      if (anim.scan > 0.03) {
-        ctx.save();
-        ctx.translate(cx, cy);
-        ctx.rotate(anim.scanAngle);
-        const sweep = ctx.createConicGradient(0, 0, 0);
-        sweep.addColorStop(0, primary(0.32 * anim.scan * errFlash));
-        sweep.addColorStop(0.18, secondary(0.08 * anim.scan));
-        sweep.addColorStop(0.24, primary(0));
-        sweep.addColorStop(1, primary(0));
-        ctx.fillStyle = sweep;
-        ctx.beginPath();
-        ctx.arc(0, 0, maxR * 0.92, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.restore();
-      }
-
-      // 3. Outward-traveling energy waves driven by real speech/mic amplitude
-      if (anim.wave > 0.04 && anim.audioLevel > 0.06 && now - lastWaveSpawn > 240 - anim.audioLevel * 110) {
-        lastWaveSpawn = now;
-        energyWaves.push({ r: 0.34, alpha: Math.min(0.85, 0.22 + anim.audioLevel * 0.65) });
-        if (energyWaves.length > 6) energyWaves.shift();
-      }
-      for (let i = energyWaves.length - 1; i >= 0; i--) {
-        const w = energyWaves[i];
-        w.r += dt * (0.42 + anim.audioLevel * 0.55);
-        w.alpha *= Math.pow(0.18, dt);
-        if (w.r >= 1.02 || w.alpha < 0.02) {
-          energyWaves.splice(i, 1);
-          continue;
-        }
-        ctx.strokeStyle = secondary(w.alpha * anim.wave);
-        ctx.lineWidth = 1.6;
-        ctx.beginPath();
-        ctx.arc(cx, cy, maxR * w.r, 0, Math.PI * 2);
-        ctx.stroke();
-      }
-
-      // 4. Outer segmented holographic ring (expands/contracts dynamically with speech amplitude)
-      const outerR = maxR * (0.90 + anim.audioLevel * 0.07 * anim.wave);
-      ctx.save();
-      ctx.translate(cx, cy);
-      ctx.rotate(anim.angle1);
-      ctx.strokeStyle = primary((0.45 + anim.audioLevel * 0.35 * anim.wave) * errFlash);
-      ctx.lineWidth = 1.6 + anim.audioLevel * 1.1 * anim.wave;
-      for (let i = 0; i < 6; i++) {
-        const a0 = (i * Math.PI) / 3 + 0.08;
-        ctx.beginPath();
-        ctx.arc(0, 0, outerR, a0, a0 + 0.72);
-        ctx.stroke();
-      }
-      // Precision tick marks
-      ctx.strokeStyle = secondary(0.35 * errFlash);
-      ctx.lineWidth = 1;
-      for (let i = 0; i < 36; i++) {
-        const a = (i * Math.PI * 2) / 36;
-        const inner = outerR * (i % 3 === 0 ? 0.90 : 0.93);
-        ctx.beginPath();
-        ctx.moveTo(Math.cos(a) * inner, Math.sin(a) * inner);
-        ctx.lineTo(Math.cos(a) * (outerR * 0.97), Math.sin(a) * (outerR * 0.97));
-        ctx.stroke();
-      }
-      ctx.restore();
-
-      // 5. Counter-rotating mid energy ring (dual-color in EXECUTING)
-      ctx.save();
-      ctx.translate(cx, cy);
-      ctx.rotate(anim.angle2);
-      for (let i = 0; i < 4; i++) {
-        const a0 = (i * Math.PI) / 2 + 0.14;
-        ctx.strokeStyle = i % 2 === 0 ? primary(0.8 * errFlash) : secondary(0.75 * errFlash);
-        ctx.lineWidth = 2.6;
-        ctx.beginPath();
-        ctx.arc(0, 0, maxR * (0.72 + anim.audioLevel * 0.04 * anim.wave), a0, a0 + 1.05);
-        ctx.stroke();
-      }
-      ctx.restore();
-
-      // 6. Inner reactor coils (12 radial fins expanding with real audio amplitude)
-      ctx.save();
-      ctx.translate(cx, cy);
-      ctx.rotate(anim.angle3);
-      for (let i = 0; i < 12; i++) {
-        const a = (i * Math.PI * 2) / 12;
-        const binVal = smoothFreqBins[(i * 2) % 24] || 0;
-        const activeFin = currentOrbState === 'thinking' || currentOrbState === 'executing'
-          ? 0.45 + 0.55 * Math.sin(t * 6 + i * 0.8)
-          : 0.42 + binVal * 0.55 * anim.wave;
-        const finOuter = maxR * (0.55 + (anim.audioLevel * 0.05 + binVal * 0.06) * anim.wave);
-        ctx.strokeStyle = (i % 2 === 0 ? primary : secondary)(Math.min(1, activeFin) * errFlash);
-        ctx.lineWidth = 2.2;
-        ctx.beginPath();
-        ctx.moveTo(Math.cos(a) * (maxR * 0.41), Math.sin(a) * (maxR * 0.41));
-        ctx.lineTo(Math.cos(a) * finOuter, Math.sin(a) * finOuter);
-        ctx.stroke();
-      }
-      ctx.restore();
-
-      // 7. Circular audio-reactive waveform driven strictly by real frequency bins (zero random data)
-      if (anim.wave > 0.02) {
-        const baseWaveR = maxR * 0.60;
-        const maxBarH = maxR * 0.24 * anim.wave;
-        for (let i = 0; i < waveBins.length; i++) {
-          const a = (i / waveBins.length) * Math.PI * 2 - Math.PI / 2;
-          const binIdx = i < 24 ? i : 47 - i;
-          const realEnergy = smoothFreqBins[binIdx] || 0;
-          const targetH = realEnergy * maxBarH;
-          waveBins[i] = lerp(waveBins[i], targetH, 0.36);
-          if (waveBins[i] > 0.5) {
-            ctx.strokeStyle = secondary(Math.min(0.92, (0.28 + realEnergy * 0.68) * anim.wave));
-            ctx.lineWidth = 2.2;
-            ctx.beginPath();
-            ctx.moveTo(cx + Math.cos(a) * baseWaveR, cy + Math.sin(a) * baseWaveR);
-            ctx.lineTo(cx + Math.cos(a) * (baseWaveR + waveBins[i]), cy + Math.sin(a) * (baseWaveR + waveBins[i]));
-            ctx.stroke();
-          }
+    function renderSafeMarkdown(rawText) {
+      const esc = escapeHtml(rawText);
+      const codeBlocks = [];
+      let text = esc.replace(/```(?:\w+)?\n?([\s\S]*?)```/g, (_, code) => {
+        const idx = codeBlocks.length;
+        codeBlocks.push(`<pre><code>${code}</code></pre>`);
+        return `\u0000CB${idx}\u0000`;
+      });
+      text = text.replace(/`([^`\n]+)`/g, '<code>$1</code>');
+      text = text.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+      const lines = text.split('\n');
+      const out = [];
+      let inList = false;
+      for (const ln of lines) {
+        const m = ln.match(/^\s*(?:[-*]|\d+\.)\s+(.+)$/);
+        if (m) {
+          if (!inList) { out.push('<ul>'); inList = true; }
+          out.push(`<li>${m[1]}</li>`);
+        } else {
+          if (inList) { out.push('</ul>'); inList = false; }
+          out.push(ln);
         }
       }
-
-      // 8. Orbiting energy particles
-      for (let i = 0; i < particles.length; i++) {
-        const p = particles[i];
-        p.angle += dt * anim.pSpeed * (0.55 + (i % 4) * 0.18);
-        const pr = maxR * (p.radius + 0.03 * Math.sin(t * 2 + p.phase));
-        const px = cx + Math.cos(p.angle) * pr;
-        const py = cy + Math.sin(p.angle) * pr;
-        ctx.fillStyle = (i % 3 === 0 ? secondary : primary)(0.75 * errFlash);
-        ctx.beginPath();
-        ctx.arc(px, py, p.size, 0, Math.PI * 2);
-        ctx.fill();
-      }
-
-      // 9. 3D-style central spherical energy core
-      const coreR = maxR * 0.32 * anim.coreScale * breath;
-      const coreGrad = ctx.createRadialGradient(
-        cx - coreR * 0.26,
-        cy - coreR * 0.26,
-        coreR * 0.08,
-        cx,
-        cy,
-        coreR
-      );
-      coreGrad.addColorStop(0, rgba(255, 255, 255, 0.98));
-      coreGrad.addColorStop(0.28, secondary(0.95));
-      coreGrad.addColorStop(0.68, primary(0.92 * errFlash));
-      coreGrad.addColorStop(1, rgba(anim.r * 0.25, anim.g * 0.25, anim.b * 0.35, 0.95));
-      ctx.fillStyle = coreGrad;
-      ctx.beginPath();
-      ctx.arc(cx, cy, coreR, 0, Math.PI * 2);
-      ctx.fill();
-
-      // Core rim & subtle error warning glyph
-      ctx.strokeStyle = rgba(200, 244, 255, 0.65 * errFlash);
-      ctx.lineWidth = 1.5;
-      ctx.stroke();
-      if (currentOrbState === 'error') {
-        ctx.fillStyle = rgba(255, 255, 255, 0.9 * errFlash);
-        ctx.font = `700 ${Math.round(coreR * 0.9)}px Inter, Segoe UI, sans-serif`;
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText('!', cx, cy + 1);
-      }
-
-      rafId = requestAnimationFrame(renderArcReactor);
+      if (inList) out.push('</ul>');
+      let html = out.join('<br>').replace(/<\/ul><br>/g, '</ul>').replace(/<br><ul>/g, '<ul>');
+      codeBlocks.forEach((blk, idx) => { html = html.replace(`\u0000CB${idx}\u0000`, blk); });
+      return html;
     }
-    rafId = requestAnimationFrame(renderArcReactor);
+
+    function renderEmptyState() {
+      if (chatLog.children.length > 0) return;
+      const wrap = document.createElement('div');
+      wrap.className = 'empty-state';
+      wrap.id = 'emptyState';
+      const h = document.createElement('h3');
+      h.textContent = 'READY FOR COMMANDS';
+      const p = document.createElement('div');
+      p.textContent = 'Try a quick command or speak "Hey Jarvis":';
+      const chips = document.createElement('div');
+      chips.className = 'chips';
+      SUGGESTIONS.forEach((cmd) => {
+        const b = document.createElement('button');
+        b.className = 'chip-btn';
+        b.textContent = cmd;
+        b.onclick = () => sendQuick(cmd);
+        chips.appendChild(b);
+      });
+      wrap.append(h, p, chips);
+      chatLog.appendChild(wrap);
+    }
+
+    function removeEmptyState() {
+      const es = document.getElementById('emptyState');
+      if (es) es.remove();
+    }
+
+    function isNearBottom() {
+      return (chatLog.scrollHeight - chatLog.scrollTop - chatLog.clientHeight) < 48;
+    }
+
+    chatLog.addEventListener('scroll', () => {
+      userScrolledUp = !isNearBottom();
+      jumpLatestBtn.classList.toggle('show', userScrolledUp && chatLog.scrollHeight > chatLog.clientHeight + 20);
+    });
+
+    function jumpToLatest() {
+      chatLog.scrollTop = chatLog.scrollHeight;
+      userScrolledUp = false;
+      jumpLatestBtn.classList.remove('show');
+    }
+
+    function maybeAutoScroll() {
+      if (!userScrolledUp) chatLog.scrollTop = chatLog.scrollHeight;
+      else jumpLatestBtn.classList.add('show');
+    }
 
     function showThinking(label = 'Thinking...') {
+      removeEmptyState();
       if (streamingEl) return;
       if (!thinkingEl) {
         thinkingEl = document.createElement('div');
@@ -778,22 +1046,68 @@
         chatLog.appendChild(thinkingEl);
       }
       thinkingEl.querySelector('.thinking-text').textContent = label;
-      chatLog.scrollTop = chatLog.scrollHeight;
+      maybeAutoScroll();
     }
 
     function hideThinking() {
-      if (thinkingEl) {
-        thinkingEl.remove();
-        thinkingEl = null;
-      }
+      if (thinkingEl) { thinkingEl.remove(); thinkingEl = null; }
     }
 
-    function addMsg(role, text, meta = '') {
+    // Stage 4: Typewriter reveal (~400 chars/sec, skippable on click, instant if >600 chars)
+    function typewriterReveal(bodyEl, fullText) {
+      if (effectsMode === 'off' || fullText.length > 600) {
+        bodyEl.innerHTML = renderSafeMarkdown(fullText);
+        return;
+      }
+      let pos = 0;
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        bodyEl.innerHTML = renderSafeMarkdown(fullText);
+      };
+      bodyEl.parentElement.addEventListener('click', finish, { once: true });
+      const stepMs = 20;
+      const charsPerStep = 8; // ~400 chars/sec
+      const timer = setInterval(() => {
+        if (done) { clearInterval(timer); return; }
+        pos = Math.min(fullText.length, pos + charsPerStep);
+        bodyEl.textContent = fullText.slice(0, pos);
+        const cur = document.createElement('span');
+        cur.className = 'tw-cursor';
+        bodyEl.appendChild(cur);
+        maybeAutoScroll();
+        if (pos >= fullText.length) {
+          clearInterval(timer);
+          finish();
+        }
+      }, stepMs);
+    }
+
+    function addMsg(role, text, meta = '', animateTypewriter = true) {
+      removeEmptyState();
       hideThinking();
       streamingEl = null;
       const div = document.createElement('div');
       div.className = `msg ${role}`;
-      div.textContent = text;
+      const body = document.createElement('div');
+      body.className = 'msg-body';
+      if (role === 'jarvis') {
+        const cp = document.createElement('button');
+        cp.className = 'copy-btn';
+        cp.textContent = 'Copy';
+        cp.onclick = (e) => {
+          e.stopPropagation();
+          navigator.clipboard?.writeText(text).then(() => showToast('Copied reply')).catch(() => {});
+        };
+        div.appendChild(cp);
+        div.appendChild(body);
+        if (animateTypewriter) typewriterReveal(body, text);
+        else body.innerHTML = renderSafeMarkdown(text);
+      } else {
+        body.textContent = text;
+        div.appendChild(body);
+      }
       if (meta) {
         const m = document.createElement('div');
         m.className = 'meta';
@@ -801,28 +1115,649 @@
         div.appendChild(m);
       }
       chatLog.appendChild(div);
-      chatLog.scrollTop = chatLog.scrollHeight;
+      maybeAutoScroll();
       return div;
+    }
+
+    function clearChatView() {
+      chatLog.innerHTML = '';
+      streamingEl = null;
+      thinkingEl = null;
+      renderEmptyState();
+    }
+
+    // Stage 3: Smooth number tweening + 60-sample sparklines
+    const statTweens = {};
+    const sparkHistory = { cpu: [], ram: [] };
+
+    function drawSparkline(canvasId, series, color) {
+      const c = document.getElementById(canvasId);
+      if (!c) return;
+      const sctx = c.getContext('2d');
+      sctx.clearRect(0, 0, c.width, c.height);
+      if (series.length < 2) return;
+      sctx.strokeStyle = color;
+      sctx.lineWidth = 1.4;
+      sctx.beginPath();
+      series.forEach((v, i) => {
+        const x = (i / 59) * (c.width - 2) + 1;
+        const y = c.height - 2 - (Math.max(0, Math.min(100, v)) / 100) * (c.height - 4);
+        if (i === 0) sctx.moveTo(x, y); else sctx.lineTo(x, y);
+      });
+      sctx.stroke();
+    }
+
+    function tweenNumber(valId, targetNum, suffix) {
+      const el = document.getElementById(valId);
+      if (!el) return;
+      const prev = statTweens[valId] ?? targetNum;
+      if (effectsMode === 'off' || Math.abs(prev - targetNum) < 0.2) {
+        statTweens[valId] = targetNum;
+        el.textContent = `${Math.round(targetNum * 10) / 10}${suffix}`;
+        return;
+      }
+      const start = performance.now();
+      const dur = 320;
+      const run = (now) => {
+        const p = Math.min(1, (now - start) / dur);
+        const cur = prev + (targetNum - prev) * p;
+        statTweens[valId] = cur;
+        el.textContent = `${suffix === '%' ? cur.toFixed(1).replace(/\.0$/, '') : Math.round(cur)}${suffix}`;
+        if (p < 1) requestAnimationFrame(run);
+      };
+      requestAnimationFrame(run);
+    }
+
+    function applyMetric(pillId, valId, num, suffix = '%') {
+      const pill = document.getElementById(pillId);
+      if (num == null || Number.isNaN(Number(num)) || String(num).toUpperCase() === 'N/A') {
+        pill.hidden = true;
+        return;
+      }
+      const v = Number(num);
+      pill.hidden = false;
+      tweenNumber(valId, v, suffix);
+      pill.classList.remove('warn', 'crit');
+      if (suffix === '%') {
+        if (v > 90) pill.classList.add('crit');
+        else if (v > 75) pill.classList.add('warn');
+      }
     }
 
     function updateStats(s) {
       if (!s) return;
-      document.getElementById('cpu').textContent = s.cpu_percent != null ? `${s.cpu_percent}%` : '--';
-      document.getElementById('ram').textContent = s.memory_percent != null ? `${s.memory_percent}%` : '--';
-      document.getElementById('bat').textContent = s.battery_percent != null ? `${s.battery_percent}%` : 'AC';
+      applyMetric('pillCpu', 'cpu', s.cpu_percent, '%');
+      applyMetric('pillRam', 'ram', s.memory_percent, '%');
+      applyMetric('pillGpu', 'gpu', s.gpu_percent, '%');
+      if (s.cpu_percent != null) {
+        sparkHistory.cpu.push(Number(s.cpu_percent));
+        if (sparkHistory.cpu.length > 60) sparkHistory.cpu.shift();
+        drawSparkline('sparkCpu', sparkHistory.cpu, Number(s.cpu_percent) > 90 ? '#ef4444' : '#38bdf8');
+      }
+      if (s.memory_percent != null) {
+        sparkHistory.ram.push(Number(s.memory_percent));
+        if (sparkHistory.ram.length > 60) sparkHistory.ram.shift();
+        drawSparkline('sparkRam', sparkHistory.ram, Number(s.memory_percent) > 90 ? '#ef4444' : '#38bdf8');
+      }
+      const batPill = document.getElementById('pillBat');
+      const batEl = document.getElementById('bat');
+      if (s.battery_percent == null) {
+        batPill.hidden = false;
+        batEl.textContent = 'AC';
+        batPill.classList.remove('warn', 'crit');
+      } else {
+        applyMetric('pillBat', 'bat', s.battery_percent, '%');
+      }
+      if (s.lat_ms != null) applyMetric('pillLat', 'lat', Math.round(s.lat_ms), 'ms');
+    }
+
+    function updateKillState(disabled) {
+      uiDisabled = !!disabled;
+      document.body.classList.toggle('killed', uiDisabled);
+      const chip = document.getElementById('pcChip');
+      const chipTxt = document.getElementById('pcChipText');
+      chip.classList.toggle('killed', uiDisabled);
+      chipTxt.textContent = uiDisabled ? 'PC CONTROL: KILLED' : 'PC CONTROL: ARMED';
+      flashEl(chip);
+      if (uiDisabled) {
+        setOrbState('KILLED');
+        document.getElementById('actingBanner').classList.remove('show');
+      } else if (currentOrbState === 'killed') {
+        setOrbState('IDLE');
+      }
+    }
+
+    // Stage 5: Action Feed
+    function clearFeed() {
+      feedItems.clear();
+      const feed = document.getElementById('uiFeed');
+      feed.innerHTML = '<div class="ui-feed-empty" id="uiFeedEmpty">No tool activity yet.</div>';
+      document.getElementById('feedCount').textContent = '0';
+    }
+
+    function upsertToolEvent(ev) {
+      const feed = document.getElementById('uiFeed');
+      const empty = document.getElementById('uiFeedEmpty');
+      if (empty) empty.remove();
+
+      const id = ev.id || `${ev.started_at || Date.now()}_${ev.name}_${Math.random()}`;
+      let item = feedItems.get(id);
+      const isNew = !item;
+      if (!item) {
+        item = document.createElement('div');
+        item.onclick = () => item.classList.toggle('expanded');
+        feed.appendChild(item);
+        feedItems.set(id, item);
+        while (feed.children.length > 100) {
+          const first = feed.firstElementChild;
+          if (!first) break;
+          for (const [k, v] of feedItems.entries()) {
+            if (v === first) { feedItems.delete(k); break; }
+          }
+          first.remove();
+        }
+      }
+      const status = (ev.status || 'success').toLowerCase();
+      const wasExpanded = item.classList.contains('expanded');
+      item.className = `ui-feed-item ${status}` + (wasExpanded ? ' expanded' : '') + (isNew ? ' flash-new' : '') + ((status === 'failed' || status === 'blocked') ? ' fail-shake' : '');
+
+      const ts = (ev.started_at || '').slice(-8) || new Date().toTimeString().slice(0, 8);
+      const dur = ev.duration_ms != null ? `${Math.round(ev.duration_ms)}ms` : '';
+      const rawDetail = `${ev.args_summary || ''}${ev.detail ? '\n' + ev.detail : ''}`.trim();
+      const trunc = rawDetail.length > 2000;
+      const shownDetail = trunc ? rawDetail.slice(0, 2000) + '...' : rawDetail;
+
+      item.innerHTML = '';
+      const row = document.createElement('div');
+      row.className = 'ui-feed-row';
+      const tsEl = document.createElement('span');
+      tsEl.className = 'ui-feed-ts';
+
+      if (status === 'running') {
+        const sp = document.createElement('span');
+        sp.className = 'spin-icon';
+        sp.textContent = '◌';
+        tsEl.append(sp, document.createTextNode(' ' + ts));
+      } else if (status === 'failed' || status === 'blocked') {
+        tsEl.textContent = `✕ ${ts}`;
+      } else {
+        const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+        svg.setAttribute('width', '12'); svg.setAttribute('height', '12'); svg.setAttribute('viewBox', '0 0 16 16');
+        svg.setAttribute('class', 'svg-check');
+        const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+        path.setAttribute('d', 'M3 8.5 L6.5 12 L13 4.5');
+        path.setAttribute('fill', 'none'); path.setAttribute('stroke', '#34d399'); path.setAttribute('stroke-width', '2');
+        svg.appendChild(path);
+        tsEl.append(svg, document.createTextNode(ts));
+      }
+
+      const sumEl = document.createElement('span');
+      sumEl.className = 'ui-feed-summary';
+      sumEl.textContent = `${ev.name} ${ev.args_summary ? '· ' + ev.args_summary : ''}`;
+      const durEl = document.createElement('span');
+      durEl.className = 'ui-feed-dur';
+      durEl.textContent = dur;
+      row.append(tsEl, sumEl, durEl);
+
+      const detWrap = document.createElement('div');
+      detWrap.className = 'ui-feed-detail-wrap';
+      const detEl = document.createElement('div');
+      detEl.className = 'ui-feed-detail';
+      detEl.textContent = shownDetail || '(no details)';
+      if (trunc) {
+        const more = document.createElement('button');
+        more.className = 'mini-btn';
+        more.style.marginTop = '6px';
+        more.textContent = 'Show more';
+        more.onclick = (e) => { e.stopPropagation(); detEl.textContent = rawDetail; };
+        detEl.appendChild(document.createElement('br'));
+        detEl.appendChild(more);
+      }
+      detWrap.appendChild(detEl);
+      item.append(row, detWrap);
+      document.getElementById('feedCount').textContent = String(feed.children.length);
+      feed.scrollTop = feed.scrollHeight;
+
+      const isPcTool = /^(desktop_|ui_|launch_app|read_window_text|screenshot_window|close_window_guarded)/.test(ev.name || '');
+      if (isPcTool && status === 'running' && !uiDisabled) {
+        setActiveToolName(ev.name);
+        setOrbState('ACTING');
+        document.getElementById('actingBannerText').textContent = `ACTING ON PC — ${ev.name}`;
+        document.getElementById('actingBanner').classList.add('show');
+      } else if (isPcTool && status !== 'running') {
+        activeToolName = '';
+        setTimeout(() => {
+          if (!activeToolName) document.getElementById('actingBanner').classList.remove('show');
+        }, 1200);
+      }
+    }
+
+    function setActiveToolName(name) {
+      activeToolName = name || '';
+      if (toolTypeTimer) clearInterval(toolTypeTimer);
+      if (!activeToolName) { activeToolTyped = ''; return; }
+      let i = 0;
+      activeToolTyped = '';
+      toolTypeTimer = setInterval(() => {
+        i++;
+        activeToolTyped = activeToolName.slice(0, i);
+        if (currentOrbState === 'acting') {
+          document.getElementById('stateLabel').textContent = `ACTING · ${activeToolTyped}`;
+        }
+        if (i >= activeToolName.length) clearInterval(toolTypeTimer);
+      }, 30);
+    }
+
+    // Stage 1 & 2: Orb State Machine + Shared Animation Loop
+    const ORB_PALETTES = {
+      idle:      { r: 34,  g: 199, b: 255, speed: 0.35 },
+      listening: { r: 126, g: 232, b: 255, speed: 0.95 },
+      thinking:  { r: 245, g: 158, b: 11,  speed: 1.85 },
+      speaking:  { r: 45,  g: 212, b: 191, speed: 0.9 },
+      acting:    { r: 59,  g: 130, b: 246, speed: 2.1 },
+      error:     { r: 239, g: 68,  b: 68,  speed: 0.6 },
+      killed:    { r: 100, g: 116, b: 139, speed: 0.0 },
+    };
+    let currentOrbState = 'idle';
+    const anim = {
+      r: 34, g: 199, b: 255, speed: 0.35,
+      fromR: 34, fromG: 199, fromB: 255, fromSpeed: 0.35,
+      toR: 34, toG: 199, toB: 255, toSpeed: 0.35,
+      transStart: 0, transDur: 600,
+      audio: 0, targetAudio: 0, t: 0, glitchUntil: 0, flashUntil: 0,
+    };
+
+    const particles = Array.from({ length: 100 }, (_, i) => ({
+      ang: (i / 100) * Math.PI * 2 + Math.random() * 0.4,
+      dist: 0.25 + Math.random() * 0.72,
+      spd: 0.14 + Math.random() * 0.24,
+      size: 1 + Math.random() * 1.6,
+    }));
+
+    const dataPulses = [];
+    let nextPulseAt = performance.now() + 3000;
+
+    function setOrbState(state) {
+      const s = String(state || 'IDLE').toUpperCase();
+      const mapped = s === 'EXECUTING' ? 'ACTING' : s;
+      document.body.dataset.state = mapped;
+      const nextKey = ORB_PALETTES[mapped.toLowerCase()] ? mapped.toLowerCase() : 'idle';
+      if (nextKey !== currentOrbState) {
+        currentOrbState = nextKey;
+        const pal = ORB_PALETTES[nextKey];
+        anim.fromR = anim.r; anim.fromG = anim.g; anim.fromB = anim.b; anim.fromSpeed = anim.speed;
+        anim.toR = pal.r; anim.toG = pal.g; anim.toB = pal.b; anim.toSpeed = pal.speed;
+        anim.transStart = performance.now();
+        if (nextKey === 'error') anim.glitchUntil = performance.now() + 650;
+      }
+      const lbl = document.getElementById('stateLabel');
+      lbl.textContent = currentOrbState === 'acting' && activeToolName ? `ACTING · ${activeToolTyped || activeToolName}` : mapped;
+      flashEl(lbl);
+      document.getElementById('micBtn').classList.toggle('recording', currentOrbState === 'listening');
+
+      if (errorTimer) { clearTimeout(errorTimer); errorTimer = null; }
+      if (currentOrbState === 'error') {
+        errorTimer = setTimeout(() => {
+          if (currentOrbState === 'error') setOrbState(uiDisabled ? 'KILLED' : 'IDLE');
+        }, 2800);
+      }
+    }
+
+    function drawBackground(now, dt) {
+      if (effectsMode === 'off') return;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const w = Math.max(1, Math.round(window.innerWidth * dpr));
+      const h = Math.max(1, Math.round(window.innerHeight * dpr));
+      if (bgCanvas.width !== w || bgCanvas.height !== h) {
+        bgCanvas.width = w; bgCanvas.height = h;
+      }
+      bgCtx.clearRect(0, 0, w, h);
+
+      // Slow parallax dot grid
+      const step = 36 * dpr;
+      const ox = ((anim.t * 4 + mouse.nx * 10) * dpr) % step;
+      const oy = ((anim.t * 3 + mouse.ny * 10) * dpr) % step;
+      bgCtx.fillStyle = `rgba(${Math.round(anim.r)},${Math.round(anim.g)},${Math.round(anim.b)},0.065)`;
+      for (let x = ox; x < w; x += step) {
+        for (let y = oy; y < h; y += step) {
+          bgCtx.fillRect(x, y, 1.5 * dpr, 1.5 * dpr);
+        }
+      }
+
+      // Data pulses every 4-9s on High/Medium
+      if (effectsMode !== 'low') {
+        if (now >= nextPulseAt) {
+          nextPulseAt = now + 4000 + Math.random() * 5000;
+          const horiz = Math.random() > 0.5;
+          dataPulses.push({
+            horiz,
+            pos: horiz ? Math.floor(Math.random() * (h / step)) * step + oy : Math.floor(Math.random() * (w / step)) * step + ox,
+            t: 0,
+            dur: 1.4,
+          });
+        }
+        for (let i = dataPulses.length - 1; i >= 0; i--) {
+          const dp = dataPulses[i];
+          dp.t += dt;
+          const p = dp.t / dp.dur;
+          if (p >= 1) { dataPulses.splice(i, 1); continue; }
+          bgCtx.strokeStyle = `rgba(${Math.round(anim.r)},${Math.round(anim.g)},${Math.round(anim.b)},${(1 - p) * 0.35})`;
+          bgCtx.lineWidth = 1.6 * dpr;
+          bgCtx.beginPath();
+          if (dp.horiz) {
+            const x1 = p * w;
+            bgCtx.moveTo(Math.max(0, x1 - 120 * dpr), dp.pos);
+            bgCtx.lineTo(x1, dp.pos);
+          } else {
+            const y1 = p * h;
+            bgCtx.moveTo(dp.pos, Math.max(0, y1 - 120 * dpr));
+            bgCtx.lineTo(dp.pos, y1);
+          }
+          bgCtx.stroke();
+        }
+      }
+    }
+
+    function drawOrb(now, dt) {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const rect = reactorCanvas.getBoundingClientRect();
+      const targetW = Math.max(120, Math.round(rect.width * dpr));
+      const targetH = Math.max(120, Math.round(rect.height * dpr));
+      if (reactorCanvas.width !== targetW || reactorCanvas.height !== targetH) {
+        reactorCanvas.width = targetW; reactorCanvas.height = targetH;
+      }
+
+      const w = reactorCanvas.width, h = reactorCanvas.height;
+      const cx = w / 2, cy = h / 2;
+      const R = Math.min(w, h) * 0.44;
+      ctx.clearRect(0, 0, w, h);
+
+      const rgba = (r, g, b, a) => `rgba(${Math.round(r)},${Math.round(g)},${Math.round(b)},${Math.max(0, Math.min(1, a)).toFixed(3)})`;
+      const isOff = effectsMode === 'off';
+      const breathe = isOff ? 1 : 1 + 0.045 * Math.sin(anim.t * 2.1);
+
+      let targetLvl = anim.targetAudio;
+      if ((currentOrbState === 'listening' || currentOrbState === 'speaking') && targetLvl < 0.05 && !isOff) {
+        targetLvl = 0.25 + 0.18 * Math.sin(anim.t * 7.2) + 0.08 * Math.cos(anim.t * 13);
+      }
+      anim.audio += (targetLvl - anim.audio) * 0.18;
+
+      const glitchActive = now < anim.glitchUntil && !isOff;
+      const jx = glitchActive ? (Math.random() - 0.5) * 6 * dpr : 0;
+      const jy = glitchActive ? (Math.random() - 0.5) * 4 * dpr : 0;
+
+      // 5 concentric rings with parallax tilt (max 6px)
+      const rings = [
+        { rad: 0.96, mult: 0.4,  segs: 8,  lw: 1.8, ticks: true,  dots: 2 },
+        { rad: 0.84, mult: -0.7, segs: 12, lw: 2.0, ticks: false, dots: 3 },
+        { rad: 0.72, mult: 1.1,  segs: 6,  lw: 1.6, ticks: true,  dots: 2 },
+        { rad: 0.58, mult: -1.5, segs: 10, lw: 1.4, ticks: false, dots: 1 },
+        { rad: 0.46, mult: 2.0,  segs: 4,  lw: 1.2, ticks: false, dots: 0 },
+      ];
+
+      rings.forEach((rg, idx) => {
+        const px = mouse.nx * (idx + 1) * 1.1 * dpr + jx;
+        const py = mouse.ny * (idx + 1) * 1.1 * dpr + jy;
+        ctx.save();
+        ctx.translate(cx + px, cy + py);
+        ctx.rotate(anim.t * anim.speed * rg.mult);
+        const rr = R * rg.rad * (1 + anim.audio * 0.04);
+        ctx.strokeStyle = rgba(anim.r, anim.g, anim.b, currentOrbState === 'killed' ? 0.22 : 0.72 - idx * 0.07);
+        ctx.lineWidth = rg.lw * dpr;
+        const arc = (Math.PI * 2) / rg.segs;
+        for (let i = 0; i < rg.segs; i++) {
+          ctx.beginPath();
+          ctx.arc(0, 0, rr, i * arc + 0.07, (i + 1) * arc - 0.14);
+          ctx.stroke();
+        }
+        if (rg.ticks) {
+          ctx.strokeStyle = rgba(anim.r, anim.g, anim.b, 0.35);
+          ctx.lineWidth = 1 * dpr;
+          for (let i = 0; i < 24; i++) {
+            const a = (i / 24) * Math.PI * 2;
+            ctx.beginPath();
+            ctx.moveTo(Math.cos(a) * (rr - 4 * dpr), Math.sin(a) * (rr - 4 * dpr));
+            ctx.lineTo(Math.cos(a) * (rr + 2 * dpr), Math.sin(a) * (rr + 2 * dpr));
+            ctx.stroke();
+          }
+        }
+        if (rg.dots && currentOrbState !== 'killed') {
+          ctx.fillStyle = rgba(255, 255, 255, 0.85);
+          for (let d = 0; d < rg.dots; d++) {
+            const a = (d / rg.dots) * Math.PI * 2;
+            ctx.beginPath();
+            ctx.arc(Math.cos(a) * rr, Math.sin(a) * rr, 2.1 * dpr, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+        ctx.restore();
+      });
+
+      // State-specific overlays: LISTENING ripples, SPEAKING 64-bar waveform, ACTING radar sweep
+      if (currentOrbState === 'listening' && !isOff) {
+        for (let k = 0; k < 2; k++) {
+          const rip = (anim.t * 0.75 + k * 0.5) % 1;
+          ctx.strokeStyle = rgba(anim.r, anim.g, anim.b, (1 - rip) * 0.65);
+          ctx.lineWidth = 1.8 * dpr;
+          ctx.beginPath();
+          ctx.arc(cx, cy, R * (0.38 + rip * 0.62), 0, Math.PI * 2);
+          ctx.stroke();
+        }
+      } else if (currentOrbState === 'speaking') {
+        const bars = 64;
+        ctx.strokeStyle = rgba(200, 250, 255, 0.85);
+        ctx.lineWidth = 1.8 * dpr;
+        for (let i = 0; i < bars; i++) {
+          const a = (i / bars) * Math.PI * 2;
+          const mag = (0.04 + anim.audio * 0.16) * (0.5 + 0.5 * Math.sin(a * 6 + anim.t * 11));
+          const r1 = R * 0.42;
+          const r2 = R * (0.45 + mag);
+          ctx.beginPath();
+          ctx.moveTo(cx + Math.cos(a) * r1, cy + Math.sin(a) * r1);
+          ctx.lineTo(cx + Math.cos(a) * r2, cy + Math.sin(a) * r2);
+          ctx.stroke();
+        }
+      } else if (currentOrbState === 'acting' && !isOff) {
+        const sweepA = anim.t * 3.2;
+        const gradS = ctx.createRadialGradient(cx, cy, 0, cx, cy, R);
+        gradS.addColorStop(0, rgba(anim.r, anim.g, anim.b, 0));
+        gradS.addColorStop(1, rgba(anim.r, anim.g, anim.b, 0.35));
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.rotate(sweepA);
+        ctx.fillStyle = gradS;
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.arc(0, 0, R * 0.94, -0.35, 0);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      }
+
+      // Particle halo (90 high, 45 medium, 0 low/off)
+      const pCount = effectsMode === 'high' ? 90 : effectsMode === 'medium' ? 45 : 0;
+      if (pCount > 0 && currentOrbState !== 'killed') {
+        for (let i = 0; i < pCount; i++) {
+          const pt = particles[i];
+          if (currentOrbState === 'listening') {
+            pt.dist -= pt.spd * dt * 1.3;
+            if (pt.dist <= 0.18) pt.dist = 0.98;
+          } else {
+            pt.dist += pt.spd * dt;
+            if (pt.dist >= 1.0) pt.dist = 0.22;
+          }
+          if (currentOrbState === 'thinking') pt.ang += dt * 1.9;
+          else pt.ang += dt * 0.25;
+          const pr = R * pt.dist;
+          const px = cx + Math.cos(pt.ang) * pr;
+          const py = cy + Math.sin(pt.ang) * pr;
+          const alpha = (1 - Math.abs(pt.dist - 0.5) * 1.8) * 0.75;
+          ctx.fillStyle = rgba(anim.r, anim.g, anim.b, alpha);
+          ctx.fillRect(px, py, pt.size * dpr, pt.size * dpr);
+        }
+      }
+
+      // Core glow + drifting lens-flare highlight
+      const coreR = R * 0.33 * breathe * (1 + anim.audio * 0.2);
+      const grad = ctx.createRadialGradient(cx + jx, cy + jy, 0, cx + jx, cy + jy, coreR * 1.35);
+      const flicker = currentOrbState === 'killed' ? 0.22 : (now < anim.flashUntil ? 1.0 : 0.92);
+      grad.addColorStop(0, rgba(255, 255, 255, flicker));
+      grad.addColorStop(0.45, rgba(anim.r, anim.g, anim.b, currentOrbState === 'killed' ? 0.2 : 0.8));
+      grad.addColorStop(1, rgba(anim.r, anim.g, anim.b, 0));
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(cx + jx, cy + jy, coreR * 1.35, 0, Math.PI * 2);
+      ctx.fill();
+
+      if (currentOrbState !== 'killed' && !isOff) {
+        const fx = cx + Math.cos(anim.t * 0.7) * coreR * 0.28;
+        const fy = cy + Math.sin(anim.t * 0.5) * coreR * 0.28;
+        const fgrad = ctx.createRadialGradient(fx, fy, 0, fx, fy, coreR * 0.45);
+        fgrad.addColorStop(0, 'rgba(255,255,255,0.65)');
+        fgrad.addColorStop(1, 'rgba(255,255,255,0)');
+        ctx.fillStyle = fgrad;
+        ctx.beginPath();
+        ctx.arc(fx, fy, coreR * 0.45, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      if (glitchActive) {
+        ctx.strokeStyle = 'rgba(255, 40, 80, 0.75)';
+        ctx.lineWidth = 2 * dpr;
+        ctx.strokeRect(cx - coreR + jx * 2, cy - coreR * 0.3, coreR * 2, coreR * 0.6);
+      }
+
+      if (currentOrbState === 'killed' || currentOrbState === 'error') {
+        ctx.fillStyle = 'rgba(255,255,255,0.85)';
+        ctx.font = `700 ${Math.round(coreR * 0.7)}px Segoe UI, sans-serif`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(currentOrbState === 'killed' ? '🔒' : '!', cx, cy + 1);
+      }
+    }
+
+    function drawStaticFrame() {
+      const pal = ORB_PALETTES[currentOrbState] || ORB_PALETTES.idle;
+      anim.r = pal.r; anim.g = pal.g; anim.b = pal.b; anim.speed = pal.speed;
+      drawOrb(performance.now(), 0);
+    }
+
+    // Shared single rAF loop + FPS/auto-downgrade monitor
+    let lastFrameTs = performance.now();
+    let lastDrawTs = 0;
+    let slowWinStart = performance.now();
+    let slowFrameSum = 0;
+    let slowFrameCount = 0;
+    let fpsFrames = 0;
+    let fpsWinStart = performance.now();
+
+    function sharedAnimationLoop(now) {
+      if (effectsMode === 'off' || document.visibilityState === 'hidden') {
+        rafId = null;
+        return;
+      }
+      if (now - lastUserActivity > 60000) idleLowPower = true;
+      const minInterval = (effectsMode === 'low' || idleLowPower) ? 50 : 0; // 20fps cap in low-power
+      if (now - lastDrawTs < minInterval) {
+        rafId = requestAnimationFrame(sharedAnimationLoop);
+        return;
+      }
+      const dt = Math.min(0.05, (now - lastFrameTs) / 1000);
+      const frameMs = now - lastDrawTs;
+      lastFrameTs = now;
+      lastDrawTs = now;
+      anim.t += dt;
+
+      // Eased 600ms state transition
+      const tp = Math.min(1, (now - anim.transStart) / anim.transDur);
+      const ease = 1 - Math.pow(1 - tp, 3);
+      anim.r = anim.fromR + (anim.toR - anim.fromR) * ease;
+      anim.g = anim.fromG + (anim.toG - anim.fromG) * ease;
+      anim.b = anim.fromB + (anim.toB - anim.fromB) * ease;
+      anim.speed = anim.fromSpeed + (anim.toSpeed - anim.fromSpeed) * ease;
+
+      // Smooth mouse parallax
+      mouse.nx += (mouse.tx - mouse.nx) * 0.1;
+      mouse.ny += (mouse.ty - mouse.ny) * 0.1;
+      document.getElementById('orbVignette').style.transform = `translate(${(mouse.nx * 5).toFixed(1)}px, ${(mouse.ny * 5).toFixed(1)}px)`;
+
+      drawBackground(now, dt);
+      drawOrb(now, dt);
+
+      // Auto-downgrade High -> Medium if avg frame time > 24ms over 3s
+      if (effectsMode === 'high' && !idleLowPower && frameMs < 200) {
+        slowFrameSum += frameMs;
+        slowFrameCount++;
+        if (now - slowWinStart >= 3000) {
+          const avgMs = slowFrameSum / Math.max(1, slowFrameCount);
+          slowWinStart = now; slowFrameSum = 0; slowFrameCount = 0;
+          if (avgMs > 24) {
+            applyEffectsMode('medium', true);
+            showToast('Auto-tuned Effects to Medium for 60 FPS');
+          }
+        }
+      }
+
+      if (isDebug) {
+        fpsFrames++;
+        if (now - fpsWinStart >= 500) {
+          const fps = Math.round((fpsFrames * 1000) / (now - fpsWinStart));
+          fpsDebugEl.textContent = `FPS ${fps} · ${effectsMode}${idleLowPower ? ' (idle)' : ''}`;
+          fpsFrames = 0; fpsWinStart = now;
+        }
+      }
+
+      rafId = requestAnimationFrame(sharedAnimationLoop);
+    }
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && effectsMode !== 'off' && !rafId) {
+        lastFrameTs = performance.now();
+        rafId = requestAnimationFrame(sharedAnimationLoop);
+      }
+    });
+
+    // Stage 5: Boot sequence (<1.6s, shortened on same-session reload)
+    function runBootSequence() {
+      const bootedBefore = sessionStorage.getItem('jarvis_booted') === '1';
+      if (bootedBefore || effectsMode === 'off') {
+        sessionStorage.setItem('jarvis_booted', '1');
+        return;
+      }
+      sessionStorage.setItem('jarvis_booted', '1');
+      document.body.classList.add('booting');
+      const items = document.querySelectorAll('.boot-item');
+      items.forEach((el, idx) => {
+        setTimeout(() => el.classList.remove('boot-item'), idx * 80);
+      });
+      setTimeout(() => {
+        document.body.classList.remove('booting');
+        anim.flashUntil = performance.now() + 260;
+      }, 360);
     }
 
     function sendAction(action, extra = {}) {
-      if (ws.readyState === 1) ws.send(JSON.stringify({ action, ...extra }));
+      if (ws && ws.readyState === 1) ws.send(JSON.stringify({ action, ...extra }));
+      else showToast('Offline — waiting for Jarvis backend');
     }
 
-    function sendQuick(text) {
-      sendAction('command', { text });
+    function triggerKill() {
+      updateKillState(true);
+      sendAction('kill_ui');
+      const kf = document.getElementById('killFlash');
+      if (effectsMode !== 'off') {
+        kf.classList.remove('flash'); void kf.offsetWidth; kf.classList.add('flash');
+        document.body.classList.remove('shake'); void document.body.offsetWidth; document.body.classList.add('shake');
+        setTimeout(() => document.body.classList.remove('shake'), 180);
+      }
+      showToast('PC CONTROL KILLED');
     }
+
+    function sendQuick(text) { sendAction('command', { text }); }
 
     function checkCliConnection() {
       const el = document.getElementById('connStatus');
-      if (ws.readyState !== 1) {
+      if (!ws || ws.readyState !== 1) {
         el.className = 'conn-status err';
         el.textContent = 'Frontend ↔ Backend WebSocket disconnected';
         return;
@@ -835,128 +1770,174 @@
     function submitInput() {
       const text = cmdInput.value.trim();
       if (!text) return;
-      const nowMs = Date.now();
-      if (text === lastSubmitText && nowMs - lastSubmitAt < 1200) return;
-      lastSubmitText = text;
-      lastSubmitAt = nowMs;
       cmdInput.value = '';
-      ensureAudioAnalyser();
+      document.getElementById('sendBtn').classList.remove('ready');
       sendAction('command', { text });
     }
 
-    ws.onmessage = (ev) => {
-      const msg = JSON.parse(ev.data);
-      if (msg.type === 'init') {
-        setOrbState(msg.state);
-        document.getElementById('stateDetail').textContent = msg.detail;
-        wakeEnabled = !!msg.wake_enabled;
-        wakeToggle.textContent = `Wake Word: ${wakeEnabled ? 'ON' : 'OFF'}`;
-        wakeToggle.classList.toggle('active', wakeEnabled);
-
-        modelSelect.innerHTML = '';
-        (msg.models || []).forEach((m) => {
-          const opt = document.createElement('option');
-          opt.value = m.id;
-          opt.textContent = m.label;
-          if (m.id === msg.model) opt.selected = true;
-          modelSelect.appendChild(opt);
-        });
-
-        voiceSelect.innerHTML = '';
-        (msg.voices || []).forEach((v) => {
-          const opt = document.createElement('option');
-          opt.value = v.id;
-          opt.textContent = v.label;
-          if (v.id === msg.voice) opt.selected = true;
-          voiceSelect.appendChild(opt);
-        });
-
-        chatLog.innerHTML = '';
-        seenMessageIds.clear();
-        streamingEl = null;
-        (msg.messages || []).forEach((m) => {
-          if (m.id != null) seenMessageIds.add(m.id);
-          addMsg(m.role, m.text, m.meta);
-        });
-        if (msg.state === 'THINKING' || msg.state === 'EXECUTING') showThinking(msg.detail || 'Thinking...');
-        document.getElementById('rearmBtn').style.display = msg.ui_disabled ? 'inline-block' : 'none';
-        updateStats(msg.stats);
-      } else if (msg.type === 'state') {
-        setOrbState(msg.state);
-        if (msg.detail) document.getElementById('stateDetail').textContent = msg.detail;
-        if (msg.state === 'THINKING' || msg.state === 'EXECUTING') {
-          showThinking(msg.detail || 'Thinking...');
-        } else {
-          hideThinking();
-        }
-      } else if (msg.type === 'level') {
-        anim.targetAudio = Math.min(1, Math.max(0, Number(msg.level) || 0));
-      } else if (msg.type === 'spectrum') {
-        const bands = Array.isArray(msg.bands) ? msg.bands : [];
-        for (let i = 0; i < 24; i++) {
-          targetFreqBins[i] = Math.min(1, Math.max(0, Number(bands[i]) || 0));
-        }
-      } else if (msg.type === 'token') {
-        hideThinking();
-        if (!streamingEl) streamingEl = addMsg('jarvis', '');
-        streamingEl.textContent += msg.delta;
-        chatLog.scrollTop = chatLog.scrollHeight;
-      } else if (msg.type === 'message') {
-        hideThinking();
-        if (msg.id != null) {
-          if (seenMessageIds.has(msg.id)) return;
-          seenMessageIds.add(msg.id);
-        }
-        if (msg.role === 'jarvis' && streamingEl) {
-          streamingEl.textContent = msg.text;
-          if (msg.meta) {
-            const m = document.createElement('div');
-            m.className = 'meta';
-            m.textContent = msg.meta;
-            streamingEl.appendChild(m);
-          }
-          streamingEl = null;
-        } else {
-          addMsg(msg.role, msg.text, msg.meta);
-        }
-      } else if (msg.type === 'stats') {
-        updateStats(msg.stats);
-      } else if (msg.type === 'config') {
-        wakeEnabled = !!msg.wake_enabled;
-        wakeToggle.textContent = `Wake Word: ${wakeEnabled ? 'ON' : 'OFF'}`;
-        wakeToggle.classList.toggle('active', wakeEnabled);
-        if (msg.model) modelSelect.value = msg.model;
-        if (msg.voice) voiceSelect.value = msg.voice;
-      } else if (msg.type === 'connection_status') {
-        const el = document.getElementById('connStatus');
-        el.className = 'conn-status ' + (msg.ok ? 'ok' : 'err');
-        el.textContent = msg.detail || (msg.ok ? 'Connected' : 'Disconnected');
-      } else if (msg.type === 'ui_status') {
-        document.getElementById('rearmBtn').style.display = msg.disabled ? 'inline-block' : 'none';
-      } else if (msg.type === 'ui_action') {
-        const feed = document.getElementById('uiFeed');
-        const item = document.createElement('div');
-        item.className = 'ui-feed-item ' + (msg.status || '');
-        item.textContent = `[${msg.status}] ${msg.tool} (${msg.window || '-'} / ${msg.element || '-'})`;
-        feed.appendChild(item);
-        while (feed.children.length > 25) feed.removeChild(feed.firstChild);
-        feed.scrollTop = feed.scrollHeight;
-      } else if (msg.type === 'approval_request') {
-        const card = document.getElementById('approvalCard');
-        document.getElementById('approvalSummary').textContent = `Tier 3 Approval: ${msg.summary}`;
-        card.classList.add('show');
-        document.getElementById('approveBtn').onclick = () => {
-          if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'approve', action_id: msg.action_id }));
-          card.classList.remove('show');
-        };
-        document.getElementById('denyBtn').onclick = () => {
-          if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'deny', action_id: msg.action_id }));
-          card.classList.remove('show');
-        };
-      } else if (msg.type === 'approval_resolved') {
-        document.getElementById('approvalCard').classList.remove('show');
+    function connectWs() {
+      if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+      setConnStatus(reconnectAttempt > 0 ? 'reconnecting' : 'disconnected');
+      try {
+        ws = new WebSocket(`ws://${location.host}/ws`);
+      } catch (e) {
+        scheduleReconnect();
+        return;
       }
-    };
+
+      ws.onopen = () => {
+        if (reconnectAttempt > 0) showToast('Reconnected to Jarvis HUD');
+        reconnectAttempt = 0;
+        setConnStatus('connected');
+        if (pingTimer) clearInterval(pingTimer);
+        pingTimer = setInterval(() => {
+          if (ws && ws.readyState === 1) ws.send(JSON.stringify({ action: 'ping', ts: performance.now() }));
+        }, 4000);
+      };
+
+      ws.onclose = () => {
+        if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
+        setConnStatus('reconnecting');
+        scheduleReconnect();
+      };
+
+      ws.onerror = () => setConnStatus('disconnected');
+
+      ws.onmessage = (ev) => {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === 'pong' && msg.ts != null) {
+          applyMetric('pillLat', 'lat', Math.max(1, Math.round(performance.now() - Number(msg.ts))), 'ms');
+        } else if (msg.type === 'init') {
+          updateKillState(!!msg.ui_disabled);
+          setOrbState(msg.ui_disabled ? 'KILLED' : msg.state);
+          document.getElementById('stateDetail').textContent = msg.detail || '';
+          wakeEnabled = !!msg.wake_enabled;
+          document.getElementById('wakeLbl').textContent = `Wake: ${wakeEnabled ? 'ON' : 'OFF'}`;
+          wakeToggle.classList.toggle('active', wakeEnabled);
+
+          modelSelect.innerHTML = '';
+          (msg.models || []).forEach((m) => {
+            const opt = document.createElement('option');
+            opt.value = m.id; opt.textContent = m.label;
+            if (m.id === msg.model) opt.selected = true;
+            modelSelect.appendChild(opt);
+          });
+
+          voiceSelect.innerHTML = '';
+          (msg.voices || []).forEach((v) => {
+            const opt = document.createElement('option');
+            opt.value = v.id; opt.textContent = v.label;
+            if (v.id === msg.voice) opt.selected = true;
+            voiceSelect.appendChild(opt);
+          });
+
+          chatLog.innerHTML = '';
+          seenMessageIds.clear();
+          streamingEl = null;
+          (msg.messages || []).forEach((m) => {
+            if (m.id != null) seenMessageIds.add(m.id);
+            addMsg(m.role, m.text, m.meta, false);
+          });
+          if (chatLog.children.length === 0) renderEmptyState();
+          if (msg.state === 'THINKING' || msg.state === 'EXECUTING' || msg.state === 'ACTING') showThinking(msg.detail || 'Thinking...');
+          updateStats(msg.stats);
+        } else if (msg.type === 'state') {
+          if (!uiDisabled || String(msg.state).toUpperCase() === 'KILLED') setOrbState(msg.state);
+          if (msg.detail) document.getElementById('stateDetail').textContent = msg.detail;
+          if (msg.state === 'THINKING' || msg.state === 'EXECUTING' || msg.state === 'ACTING') {
+            showThinking(msg.detail || 'Thinking...');
+          } else {
+            hideThinking();
+          }
+        } else if (msg.type === 'level') {
+          anim.targetAudio = Math.min(1, Math.max(0, Number(msg.level) || 0));
+        } else if (msg.type === 'token') {
+          removeEmptyState();
+          hideThinking();
+          if (!streamingEl) streamingEl = addMsg('jarvis', '', '', false);
+          const body = streamingEl.querySelector('.msg-body');
+          body.textContent += msg.delta;
+          maybeAutoScroll();
+        } else if (msg.type === 'message') {
+          hideThinking();
+          if (msg.id != null) {
+            if (seenMessageIds.has(msg.id)) return;
+            seenMessageIds.add(msg.id);
+          }
+          if (msg.role === 'jarvis' && streamingEl) {
+            streamingEl.querySelector('.msg-body').innerHTML = renderSafeMarkdown(msg.text);
+            if (msg.meta) {
+              const m = document.createElement('div');
+              m.className = 'meta'; m.textContent = msg.meta;
+              streamingEl.appendChild(m);
+            }
+            streamingEl = null;
+          } else {
+            addMsg(msg.role, msg.text, msg.meta, true);
+          }
+        } else if (msg.type === 'stats') {
+          updateStats(msg.stats);
+        } else if (msg.type === 'config') {
+          wakeEnabled = !!msg.wake_enabled;
+          document.getElementById('wakeLbl').textContent = `Wake: ${wakeEnabled ? 'ON' : 'OFF'}`;
+          wakeToggle.classList.toggle('active', wakeEnabled);
+          if (msg.model) modelSelect.value = msg.model;
+          if (msg.voice) voiceSelect.value = msg.voice;
+        } else if (msg.type === 'connection_status') {
+          const el = document.getElementById('connStatus');
+          el.className = 'conn-status ' + (msg.ok ? 'ok' : 'err');
+          el.textContent = msg.detail || (msg.ok ? 'Connected' : 'Disconnected');
+          flashEl(el);
+        } else if (msg.type === 'ui_status') {
+          updateKillState(!!msg.disabled);
+        } else if (msg.type === 'tool_event') {
+          upsertToolEvent(msg);
+        } else if (msg.type === 'ui_action') {
+          upsertToolEvent({
+            id: `legacy_${msg.ts}_${msg.tool}`,
+            name: msg.tool,
+            args_summary: `${msg.window || '-'} / ${msg.element || '-'}`,
+            detail: msg.detail || '',
+            status: msg.status === 'allowed' ? 'success' : msg.status === 'blocked' ? 'blocked' : msg.status,
+            started_at: msg.ts,
+          });
+        } else if (msg.type === 'approval_request') {
+          const card = document.getElementById('approvalCard');
+          document.getElementById('approvalSummary').textContent = `Tier 3 Approval: ${msg.summary}`;
+          card.classList.add('show');
+          document.getElementById('approveBtn').onclick = () => {
+            if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'approve', action_id: msg.action_id }));
+            card.classList.remove('show');
+          };
+          document.getElementById('denyBtn').onclick = () => {
+            if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'deny', action_id: msg.action_id }));
+            card.classList.remove('show');
+          };
+        } else if (msg.type === 'approval_resolved') {
+          document.getElementById('approvalCard').classList.remove('show');
+        }
+      };
+    }
+
+    function scheduleReconnect() {
+      if (reconnectTimer) return;
+      const delayMs = Math.min(10000, 1000 * Math.pow(2, reconnectAttempt));
+      reconnectAttempt = Math.min(reconnectAttempt + 1, 5);
+      showToast(`Disconnected. Reconnecting in ${Math.round(delayMs / 1000)}s...`);
+      reconnectTimer = setTimeout(connectWs, delayMs);
+    }
+
+    document.addEventListener('keydown', (e) => {
+      if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'k') {
+        e.preventDefault(); triggerKill();
+      } else if (e.ctrlKey && e.key.toLowerCase() === 'l') {
+        e.preventDefault(); clearChatView();
+      } else if (e.key === 'Escape') {
+        sendAction('stop_task');
+      } else if (e.key === '/' && document.activeElement !== cmdInput && !/INPUT|SELECT|TEXTAREA/.test(document.activeElement?.tagName || '')) {
+        e.preventDefault(); cmdInput.focus();
+      }
+    });
 
     document.getElementById('sendBtn').onclick = submitInput;
     document.getElementById('stopBtn').onclick = () => sendAction('stop_task');
@@ -967,6 +1948,40 @@
     modelSelect.onchange = () => sendAction('set_model', { model: modelSelect.value });
     voiceSelect.onchange = () => sendAction('set_voice', { voice: voiceSelect.value });
     wakeToggle.onclick = () => sendAction('toggle_wake', { enabled: !wakeEnabled });
+
+    renderEmptyState();
+    applyEffectsMode(effectsMode, true);
+    runBootSequence();
+
+    // Stage 8: ?demo=1 cycles states every 4s and fires sample chat, feed, and toast events
+    if (isDemo) {
+      const states = ['IDLE', 'LISTENING', 'THINKING', 'SPEAKING', 'ACTING', 'ERROR', 'KILLED'];
+      let idx = 0;
+      document.getElementById('stateDetail').textContent = 'Demo mode (?demo=1)';
+      setConnStatus('connected');
+      updateStats({ cpu_percent: 28, memory_percent: 92, battery_percent: 87, lat_ms: 14 });
+      addMsg('user', 'System status', '');
+      addMsg('jarvis', '**All systems nominal, sir.** Memory is at `92%`.\n- CPU: 28%\n- Network: Online', 'local · 0.3s', true);
+      upsertToolEvent({ id: 'd1', name: 'desktop_show_numbers', args_summary: 'Calculator', status: 'running', started_at: '15:48:01' });
+      setTimeout(() => upsertToolEvent({ id: 'd1', name: 'desktop_show_numbers', args_summary: 'Calculator (36 controls)', status: 'success', started_at: '15:48:01', duration_ms: 210 }), 1400);
+
+      setInterval(() => {
+        const st = states[idx % states.length];
+        idx++;
+        if (st === 'ACTING') setActiveToolName('desktop_click_number');
+        else setActiveToolName('');
+        updateKillState(st === 'KILLED');
+        setOrbState(st);
+        updateStats({ cpu_percent: 18 + (idx * 13) % 70, memory_percent: 88 + (idx % 6), battery_percent: 87, lat_ms: 8 + (idx * 3) % 15 });
+        if (st === 'THINKING') showThinking('Analyzing screen...');
+        else hideThinking();
+        if (st === 'SPEAKING') addMsg('jarvis', 'Executing your request, sir. **Click verified.**', 'local · 0.4s', true);
+        if (st === 'ERROR') upsertToolEvent({ id: `err_${idx}`, name: 'desktop_type', args_summary: 'PowerShell (blocked)', detail: 'Process is blocklisted for security.', status: 'failed', started_at: new Date().toTimeString().slice(0, 8), duration_ms: 12 });
+        showToast(`Demo state: ${st}`);
+      }, 4000);
+    } else {
+      connectWs();
+    }
   </script>
 </body>
 </html>

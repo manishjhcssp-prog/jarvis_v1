@@ -153,6 +153,22 @@ def create_app(bridge: HudBridge) -> FastAPI:
                                 try:
                                     ev = json.loads(ln)
                                     await bridge._broadcast(json.dumps({"type": "ui_action", **ev}))
+                                    ev_status = str(ev.get("status") or "allowed")
+                                    mapped_status = "success" if ev_status == "allowed" else "failed" if ev_status in {"blocked", "error"} else ev_status
+                                    await bridge._broadcast(
+                                        json.dumps(
+                                            {
+                                                "type": "tool_event",
+                                                "id": f"ui_{ev.get('ts', '')}_{ev.get('tool', '')}",
+                                                "name": str(ev.get("tool") or "tool"),
+                                                "args_summary": f"{ev.get('window') or '-'} / {ev.get('element') or '-'}",
+                                                "detail": str(ev.get("detail") or ""),
+                                                "status": mapped_status,
+                                                "started_at": str(ev.get("ts") or ""),
+                                                "duration_ms": ev.get("duration_ms"),
+                                            }
+                                        )
+                                    )
                                 except Exception:
                                     pass
                     st = ui_control._read_state()
@@ -240,17 +256,20 @@ def create_app(bridge: HudBridge) -> FastAPI:
                 elif action == "stop_task":
                     if bridge.on_stop_task:
                         bridge.on_stop_task()
+                elif action == "ping":
+                    await websocket.send_text(json.dumps({"type": "pong", "ts": data.get("ts")}))
                 elif action == "kill_ui":
                     ui_control.set_kill_switch(True, "HUD kill button")
                     if bridge.on_stop_task:
                         bridge.on_stop_task()
                     bridge._emit({"type": "ui_status", "disabled": True})
-                    bridge.set_state("IDLE", "UI disarmed by KILL UI")
+                    bridge.set_state("KILLED", "UI disarmed by KILL UI")
                 elif action == "rearm_ui":
                     ui_control.set_kill_switch(False, "Re-armed from HUD")
                     if bridge.on_rearm_ui:
                         bridge.on_rearm_ui()
                     bridge._emit({"type": "ui_status", "disabled": False})
+                    bridge.set_state("IDLE", "PC control re-armed")
                 elif data.get("type") in ("approve", "deny") and data.get("action_id"):
                     res = ui_control.resolve_approval(str(data["action_id"]), approved=(data.get("type") == "approve"))
                     bridge._emit({"type": "approval_resolved", **res})
