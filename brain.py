@@ -269,6 +269,11 @@ class JarvisBrain:
             return BrainReply(text="Stopped and UI control disarmed, sir. Re-arm it from the HUD.", source="local")
 
         if q in {"re-arm", "rearm", "re-arm ui", "rearm ui", "arm ui"}:
+            if origin != "typed":
+                return BrainReply(
+                    text="Re-arming is HUD-only, sir. Please use the Re-arm UI button in the HUD.",
+                    source="local",
+                )
             ui_control.set_kill_switch(False, f"Re-armed by {origin} command")
             return BrainReply(text="UI control re-armed, sir.", source="local")
 
@@ -668,7 +673,7 @@ class JarvisBrain:
             prompt,
             re.IGNORECASE,
         ):
-            return BrainReply(text="UI is disarmed, press Re-arm or say 're-arm'", source="local")
+            return BrainReply(text="UI is disarmed, sir. Press Re-arm UI in the HUD.", source="local")
 
         # Prevent unbounded context growth across many turns (reset if total ctx OR growth hits cap)
         grown_tokens = max(0, self.last_tokens - self.baseline_tokens)
@@ -1061,7 +1066,7 @@ class JarvisBrain:
         if not (use_session and self.conversation_id):
             mem_ctx = system_actions.format_memory_context()
             if mem_ctx:
-                effective_prompt = f"[Saved User Memory: {mem_ctx}]\n\n{prompt}"
+                effective_prompt = f"{mem_ctx}\n\n{prompt}"
 
         if not self._persistent_disabled:
             persistent_reply = self._run_agy_persistent(effective_prompt, use_session, on_status, on_token)

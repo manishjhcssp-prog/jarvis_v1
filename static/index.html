@@ -4,6 +4,15 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>J.A.R.V.I.S. // Local Command Interface</title>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "/static/vendor/three/three.module.min.js",
+        "three/addons/": "/static/vendor/three/addons/",
+        "@pixiv/three-vrm": "/static/vendor/three-vrm/three-vrm.module.min.js"
+      }
+    }
+  </script>
   <style>
     @property --border-angle {
       syntax: "<angle>";
@@ -356,6 +365,34 @@
       transition: filter 0.6s var(--ease);
     }
     body[data-state="KILLED"] #arcReactorCanvas { filter: grayscale(1) opacity(0.5); }
+
+    /* 3D Character Avatar mount (hidden in default Orb mode) */
+    .avatar-mount {
+      display: none;
+      width: 100%;
+      height: 280px;
+      min-height: 280px;
+      flex-shrink: 0;
+      position: relative;
+      cursor: pointer;
+      border-radius: 12px;
+      overflow: hidden;
+      background: radial-gradient(circle at 50% 42%, rgba(var(--state-rgb), 0.14) 0%, transparent 72%);
+    }
+    body[data-avatar="character"] .avatar-mount { display: block; }
+    body[data-avatar="character"] .orb-wrap { display: none; }
+    body[data-avatar="character"] .core-panel { overflow: hidden; }
+    body[data-avatar="character"] .ui-feed-box { min-height: 80px; }
+    .avatar-loading {
+      position: absolute;
+      inset: 0;
+      display: grid;
+      place-items: center;
+      font-size: 12px;
+      color: var(--muted);
+      letter-spacing: 0.08em;
+      pointer-events: none;
+    }
 
     .status-label {
       font-size: 13px; letter-spacing: 0.2em; font-weight: 700;
@@ -756,6 +793,10 @@
         <option value="low">Effects: Low</option>
         <option value="off">Effects: Off</option>
       </select>
+      <select id="avatarSelect" title="Avatar Display Mode">
+        <option value="orb">Avatar: Orb</option>
+        <option value="character">Avatar: Character</option>
+      </select>
       <select id="themeSelect" title="HUD Theme">
         <option value="cyan">Theme: Cyan</option>
         <option value="gold">Theme: Gold</option>
@@ -768,6 +809,7 @@
   <main>
     <section class="core-panel boot-item">
       <span class="corner tl"></span><span class="corner tr"></span><span class="corner bl"></span><span class="corner br"></span>
+      <div class="avatar-mount" id="avatarMount" title="Click to Speak (Push-to-Talk)"></div>
       <div class="status-label" id="stateLabel">IDLE</div>
       <div class="orb-wrap" id="orbTrigger" title="Click to Speak (Push-to-Talk)">
         <div class="orb-vignette" id="orbVignette"></div>
@@ -834,6 +876,8 @@
     const wakeToggle = document.getElementById('wakeToggle');
     const themeSelect = document.getElementById('themeSelect');
     const effectsSelect = document.getElementById('effectsSelect');
+    const avatarSelect = document.getElementById('avatarSelect');
+    const avatarMount = document.getElementById('avatarMount');
     const bgCanvas = document.getElementById('bgCanvas');
     const bgCtx = bgCanvas.getContext('2d');
     const reactorCanvas = document.getElementById('arcReactorCanvas');
@@ -857,6 +901,9 @@
     let toolTypeTimer = null;
     let errorTimer = null;
     let rafId = null;
+    let avatarMode = 'orb';
+    let avatarCtrl = null;
+    let avatarLoading = false;
     let lastUserActivity = performance.now();
     let idleLowPower = false;
     const seenMessageIds = new Set();
@@ -880,13 +927,83 @@
       if (mode === 'off') {
         if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
         drawStaticFrame();
-      } else if (!rafId && document.visibilityState === 'visible') {
+      } else if (avatarMode !== 'character' && !rafId && document.visibilityState === 'visible') {
         lastFrameTs = performance.now();
         rafId = requestAnimationFrame(sharedAnimationLoop);
+      }
+      if (avatarCtrl) {
+        try { avatarCtrl.setEffects(mode); } catch (_) {}
       }
       if (!silent) showToast(`Effects: ${mode.toUpperCase()}`);
     }
     effectsSelect.onchange = () => applyEffectsMode(effectsSelect.value);
+
+    // 3D Character Avatar mode (Orb is default & fallback; lazy-loaded on first use)
+    async function setAvatarMode(mode, save = true) {
+      const next = mode === 'character' ? 'character' : 'orb';
+      avatarSelect.value = next;
+      if (save) localStorage.setItem('jarvis_hud_avatar', next);
+
+      if (next === 'orb') {
+        avatarMode = 'orb';
+        document.body.dataset.avatar = 'orb';
+        if (avatarCtrl) {
+          try { avatarCtrl.dispose(); } catch (err) { console.error('Avatar dispose error:', err); }
+          avatarCtrl = null;
+          window.__jarvisAvatar = null;
+        }
+        avatarMount.innerHTML = '';
+        if (effectsMode !== 'off' && !rafId && document.visibilityState === 'visible') {
+          lastFrameTs = performance.now();
+          rafId = requestAnimationFrame(sharedAnimationLoop);
+        }
+        return;
+      }
+
+      if (avatarLoading || (avatarMode === 'character' && avatarCtrl)) return;
+      avatarMode = 'character';
+      document.body.dataset.avatar = 'character';
+      // Pause orb animation loop while Character is active
+      if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
+
+      avatarLoading = true;
+      avatarMount.innerHTML = '<div class="avatar-loading">Loading 3D avatar...</div>';
+      try {
+        const mod = await import('/static/avatar.js');
+        if (avatarMode !== 'character') {
+          avatarLoading = false;
+          return;
+        }
+        const ctrl = await mod.mountAvatar(avatarMount, {
+          state: currentOrbState,
+          effects: effectsMode,
+        });
+        if (avatarMode !== 'character') {
+          ctrl.dispose();
+          avatarLoading = false;
+          return;
+        }
+        avatarCtrl = ctrl;
+        window.__jarvisAvatar = ctrl;
+        avatarCtrl.setState(currentOrbState);
+        avatarCtrl.setLevel(anim.targetAudio);
+        avatarCtrl.updateThemeColor();
+      } catch (err) {
+        console.error('Failed to load 3D avatar, falling back to Orb:', err);
+        avatarMode = 'orb';
+        document.body.dataset.avatar = 'orb';
+        avatarSelect.value = 'orb';
+        localStorage.setItem('jarvis_hud_avatar', 'orb');
+        avatarMount.innerHTML = '';
+        if (effectsMode !== 'off' && !rafId && document.visibilityState === 'visible') {
+          lastFrameTs = performance.now();
+          rafId = requestAnimationFrame(sharedAnimationLoop);
+        }
+      } finally {
+        avatarLoading = false;
+      }
+    }
+    avatarSelect.onchange = () => { setAvatarMode(avatarSelect.value, true); };
 
     // Theme persistence
     const savedTheme = localStorage.getItem('jarvis_hud_theme') || 'cyan';
@@ -895,6 +1012,9 @@
     themeSelect.onchange = () => {
       document.body.dataset.theme = themeSelect.value;
       localStorage.setItem('jarvis_hud_theme', themeSelect.value);
+      if (avatarCtrl) {
+        try { avatarCtrl.updateThemeColor(); } catch (_) {}
+      }
     };
 
     // Button click ripple
@@ -1394,6 +1514,9 @@
       lbl.textContent = currentOrbState === 'acting' && activeToolName ? `ACTING · ${activeToolTyped || activeToolName}` : mapped;
       flashEl(lbl);
       document.getElementById('micBtn').classList.toggle('recording', currentOrbState === 'listening');
+      if (avatarCtrl) {
+        try { avatarCtrl.setState(currentOrbState); } catch (_) {}
+      }
 
       if (errorTimer) { clearTimeout(errorTimer); errorTimer = null; }
       if (currentOrbState === 'error') {
@@ -1652,7 +1775,7 @@
     let fpsWinStart = performance.now();
 
     function sharedAnimationLoop(now) {
-      if (effectsMode === 'off' || document.visibilityState === 'hidden') {
+      if (effectsMode === 'off' || avatarMode === 'character' || document.visibilityState === 'hidden') {
         rafId = null;
         return;
       }
@@ -1711,7 +1834,7 @@
     }
 
     document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible' && effectsMode !== 'off' && !rafId) {
+      if (document.visibilityState === 'visible' && effectsMode !== 'off' && avatarMode !== 'character' && !rafId) {
         lastFrameTs = performance.now();
         rafId = requestAnimationFrame(sharedAnimationLoop);
       }
@@ -1850,7 +1973,11 @@
             hideThinking();
           }
         } else if (msg.type === 'level') {
-          anim.targetAudio = Math.min(1, Math.max(0, Number(msg.level) || 0));
+          const lvl = Math.min(1, Math.max(0, Number(msg.level) || 0));
+          anim.targetAudio = lvl;
+          if (avatarCtrl) {
+            try { avatarCtrl.setLevel(lvl); } catch (_) {}
+          }
         } else if (msg.type === 'token') {
           removeEmptyState();
           hideThinking();
@@ -1944,6 +2071,7 @@
     cmdInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') submitInput(); });
     document.getElementById('micBtn').onclick = () => sendAction('mic');
     document.getElementById('orbTrigger').onclick = () => sendAction('mic');
+    avatarMount.onclick = () => sendAction('mic');
     document.getElementById('resetBtn').onclick = () => sendAction('reset');
     modelSelect.onchange = () => sendAction('set_model', { model: modelSelect.value });
     voiceSelect.onchange = () => sendAction('set_voice', { voice: voiceSelect.value });
@@ -1952,6 +2080,12 @@
     renderEmptyState();
     applyEffectsMode(effectsMode, true);
     runBootSequence();
+    const savedAvatar = localStorage.getItem('jarvis_hud_avatar') || 'orb';
+    if (savedAvatar === 'character') {
+      setAvatarMode('character', false);
+    } else {
+      document.body.dataset.avatar = 'orb';
+    }
 
     // Stage 8: ?demo=1 cycles states every 4s and fires sample chat, feed, and toast events
     if (isDemo) {

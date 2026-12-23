@@ -10,7 +10,7 @@ import threading
 from typing import Any, Callable, Optional
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
 import uvicorn
 
 import config
@@ -226,6 +226,45 @@ def create_app(bridge: HudBridge) -> FastAPI:
         html = (config.STATIC_DIR / "index.html").read_text(encoding="utf-8")
         return HTMLResponse(content=html)
 
+    def _is_authorized_hud_request(request: Request) -> bool:
+        if request.headers.get("host") != expected_host:
+            return False
+        cookie_val = request.cookies.get("jarvis_hud", "")
+        return bool(cookie_val and secrets.compare_digest(cookie_val, bridge.session_cookie))
+
+    def _serve_restricted_file(request: Request, allowed_root, rel_path: str) -> Response:
+        if not _is_authorized_hud_request(request):
+            return Response(status_code=403, content="Unauthorized static access")
+        root = allowed_root.resolve()
+        target = (root / rel_path).resolve()
+        try:
+            target.relative_to(root)
+        except ValueError:
+            return Response(status_code=403, content="Forbidden path")
+        if not target.is_file():
+            return Response(status_code=404, content="Not found")
+        media_type = None
+        suffix = target.suffix.lower()
+        if suffix in (".js", ".mjs"):
+            media_type = "application/javascript"
+        elif suffix == ".vrm":
+            media_type = "application/octet-stream"
+        elif suffix == ".json":
+            media_type = "application/json"
+        return FileResponse(path=target, media_type=media_type)
+
+    @app.get("/static/avatar.js")
+    async def static_avatar_js(request: Request) -> Response:
+        return _serve_restricted_file(request, config.STATIC_DIR, "avatar.js")
+
+    @app.get("/static/vendor/{file_path:path}")
+    async def static_vendor(request: Request, file_path: str) -> Response:
+        return _serve_restricted_file(request, config.STATIC_DIR / "vendor", file_path)
+
+    @app.get("/static/avatars/{file_path:path}")
+    async def static_avatars(request: Request, file_path: str) -> Response:
+        return _serve_restricted_file(request, config.STATIC_DIR / "avatars", file_path)
+
     @app.websocket("/ws")
     async def ws_endpoint(websocket: WebSocket) -> None:
         host = websocket.headers.get("host")
@@ -245,50 +284,57 @@ def create_app(bridge: HudBridge) -> FastAPI:
             await websocket.send_text(json.dumps(bridge.snapshot()))
             while True:
                 raw = await websocket.receive_text()
-                data = json.loads(raw)
-                action = data.get("action")
-                if action == "command" and data.get("text") and bridge.on_text_command:
-                    threading.Thread(target=bridge.on_text_command, args=(data["text"],), daemon=True).start()
-                elif action == "mic" and bridge.on_trigger_mic:
-                    bridge.on_trigger_mic()
-                elif action == "stop_speaking" and bridge.on_stop_speaking:
-                    bridge.on_stop_speaking()
-                elif action == "stop_task":
-                    if bridge.on_stop_task:
-                        bridge.on_stop_task()
-                elif action == "ping":
-                    await websocket.send_text(json.dumps({"type": "pong", "ts": data.get("ts")}))
-                elif action == "kill_ui":
-                    ui_control.set_kill_switch(True, "HUD kill button")
-                    if bridge.on_stop_task:
-                        bridge.on_stop_task()
-                    bridge._emit({"type": "ui_status", "disabled": True})
-                    bridge.set_state("KILLED", "UI disarmed by KILL UI")
-                elif action == "rearm_ui":
-                    ui_control.set_kill_switch(False, "Re-armed from HUD")
-                    if bridge.on_rearm_ui:
-                        bridge.on_rearm_ui()
-                    bridge._emit({"type": "ui_status", "disabled": False})
-                    bridge.set_state("IDLE", "PC control re-armed")
-                elif data.get("type") in ("approve", "deny") and data.get("action_id"):
-                    res = ui_control.resolve_approval(str(data["action_id"]), approved=(data.get("type") == "approve"))
-                    bridge._emit({"type": "approval_resolved", **res})
-                elif action == "toggle_wake" and bridge.on_toggle_wake:
-                    enabled = bool(data.get("enabled", True))
-                    bridge.wake_enabled = enabled
-                    bridge.on_toggle_wake(enabled)
-                    bridge._emit({"type": "config", "model": bridge.model, "voice": bridge.voice, "wake_enabled": bridge.wake_enabled})
-                elif action == "set_model" and data.get("model") and bridge.on_change_model:
-                    bridge.on_change_model(str(data["model"]))
-                elif action == "set_voice" and data.get("voice") and bridge.on_change_voice:
-                    threading.Thread(target=bridge.on_change_voice, args=(str(data["voice"]),), daemon=True).start()
-                elif action == "reset" and bridge.on_reset_session:
-                    bridge.on_reset_session()
-                elif action == "check_connection" and bridge.on_check_connection:
-                    def _run_check() -> None:
-                        res = bridge.on_check_connection()  # type: ignore[misc]
-                        bridge._emit({"type": "connection_status", **res})
-                    threading.Thread(target=_run_check, daemon=True).start()
+                try:
+                    data = json.loads(raw)
+                    if not isinstance(data, dict):
+                        continue
+                    action = data.get("action")
+                    if action == "command" and data.get("text") and bridge.on_text_command:
+                        threading.Thread(target=bridge.on_text_command, args=(data["text"],), daemon=True).start()
+                    elif action == "mic" and bridge.on_trigger_mic:
+                        bridge.on_trigger_mic()
+                    elif action == "stop_speaking" and bridge.on_stop_speaking:
+                        bridge.on_stop_speaking()
+                    elif action == "stop_task":
+                        if bridge.on_stop_task:
+                            bridge.on_stop_task()
+                    elif action == "ping":
+                        await websocket.send_text(json.dumps({"type": "pong", "ts": data.get("ts")}))
+                    elif action == "kill_ui":
+                        ui_control.set_kill_switch(True, "HUD kill button")
+                        if bridge.on_stop_task:
+                            bridge.on_stop_task()
+                        bridge._emit({"type": "ui_status", "disabled": True})
+                        bridge.set_state("KILLED", "UI disarmed by KILL UI")
+                    elif action == "rearm_ui":
+                        ui_control.set_kill_switch(False, "Re-armed from HUD")
+                        if bridge.on_rearm_ui:
+                            bridge.on_rearm_ui()
+                        bridge._emit({"type": "ui_status", "disabled": False})
+                        bridge.set_state("IDLE", "PC control re-armed")
+                    elif data.get("type") in ("approve", "deny") and data.get("action_id"):
+                        res = ui_control.resolve_approval(str(data["action_id"]), approved=(data.get("type") == "approve"))
+                        bridge._emit({"type": "approval_resolved", **res})
+                    elif action == "toggle_wake" and bridge.on_toggle_wake:
+                        enabled = bool(data.get("enabled", True))
+                        bridge.wake_enabled = enabled
+                        bridge.on_toggle_wake(enabled)
+                        bridge._emit({"type": "config", "model": bridge.model, "voice": bridge.voice, "wake_enabled": bridge.wake_enabled})
+                    elif action == "set_model" and data.get("model") and bridge.on_change_model:
+                        bridge.on_change_model(str(data["model"]))
+                    elif action == "set_voice" and data.get("voice") and bridge.on_change_voice:
+                        threading.Thread(target=bridge.on_change_voice, args=(str(data["voice"]),), daemon=True).start()
+                    elif action == "reset" and bridge.on_reset_session:
+                        bridge.on_reset_session()
+                    elif action == "check_connection" and bridge.on_check_connection:
+                        def _run_check() -> None:
+                            res = bridge.on_check_connection()  # type: ignore[misc]
+                            bridge._emit({"type": "connection_status", **res})
+                        threading.Thread(target=_run_check, daemon=True).start()
+                except WebSocketDisconnect:
+                    raise
+                except Exception:
+                    continue  # skip one bad message, keep the connection
         except WebSocketDisconnect:
             pass
         except Exception:

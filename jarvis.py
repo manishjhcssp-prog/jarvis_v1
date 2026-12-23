@@ -180,6 +180,9 @@ class JarvisApp:
                 ui_control.auto_clear_non_explicit_latch()
             self.pause_wake_event.set()
             ui_control.begin_user_turn()
+            # Created before the try so the finally block can always reference them
+            barge_stop = threading.Event()
+            barge_thread: Optional[threading.Thread] = None
             try:
                 self.voice_out.stop()
                 self.hud.add_message("user", clean)
@@ -197,8 +200,6 @@ class JarvisApp:
                 first_token_s: Optional[float] = None
                 first_audio_s: Optional[float] = None
                 speech_stream = None
-                barge_stop = threading.Event()
-                barge_thread: Optional[threading.Thread] = None
 
                 def _barge_worker() -> None:
                     assert self.speech_in is not None

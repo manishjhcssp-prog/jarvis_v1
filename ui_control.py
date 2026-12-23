@@ -1398,22 +1398,36 @@ def close_window_guarded(window: str, approval_id: str = "") -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # Global Kill-Switch Hotkey (Ctrl+Shift+Pause)
 # ---------------------------------------------------------------------------
+_HOTKEY_LOCK = threading.Lock()
+_HOTKEY_LISTENER: Optional[Any] = None
+_HOTKEY_CALLBACK: Optional[Callable[[], None]] = None
+
+
 def start_kill_switch_hotkey(on_trigger: Optional[Callable[[], None]] = None) -> Optional[Any]:
-    """Register global Ctrl+Shift+Pause kill switch via pynput (returns listener or None)."""
-    try:
-        from pynput import keyboard
+    """Register the global Ctrl+Shift+Pause kill switch once (singleton); repeat calls reuse the listener."""
+    global _HOTKEY_LISTENER, _HOTKEY_CALLBACK
+    with _HOTKEY_LOCK:
+        if on_trigger is not None:
+            _HOTKEY_CALLBACK = on_trigger
+        existing = _HOTKEY_LISTENER
+        if existing is not None and existing.is_alive():
+            return existing
+        try:
+            from pynput import keyboard
 
-        def _fire() -> None:
-            set_kill_switch(True, reason="Global Ctrl+Shift+Pause hotkey")
-            if on_trigger is not None:
-                try:
-                    on_trigger()
-                except Exception:
-                    pass
+            def _fire() -> None:
+                set_kill_switch(True, reason="Global Ctrl+Shift+Pause hotkey")
+                cb = _HOTKEY_CALLBACK
+                if cb is not None:
+                    try:
+                        cb()
+                    except Exception:
+                        pass
 
-        hotkeys = keyboard.GlobalHotKeys({"<ctrl>+<shift>+<pause>": _fire})
-        hotkeys.daemon = True
-        hotkeys.start()
-        return hotkeys
-    except Exception:
-        return None
+            hotkeys = keyboard.GlobalHotKeys({"<ctrl>+<shift>+<pause>": _fire})
+            hotkeys.daemon = True
+            hotkeys.start()
+            _HOTKEY_LISTENER = hotkeys
+            return hotkeys
+        except Exception:
+            return None
