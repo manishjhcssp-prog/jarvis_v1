@@ -129,11 +129,12 @@ def create_app(bridge: HudBridge) -> FastAPI:
             seen_approvals: set[str] = set()
             tick = 0
             while True:
-                await asyncio.sleep(0.3)
-                tick += 1
                 if not bridge._clients:
+                    await asyncio.sleep(1.0)
                     continue
-                if tick % 5 == 0:
+                await asyncio.sleep(0.5)
+                tick += 1
+                if tick % 4 == 0:
                     try:
                         stats = await asyncio.to_thread(system_actions.get_system_status)
                         await bridge._broadcast(json.dumps({"type": "stats", "stats": stats}))
@@ -345,7 +346,7 @@ def create_app(bridge: HudBridge) -> FastAPI:
     return app
 
 
-def start_hud_thread(bridge: HudBridge) -> threading.Thread:
+def start_hud_thread(bridge: HudBridge) -> tuple[threading.Thread, uvicorn.Server]:
     app = create_app(bridge)
     server_config = uvicorn.Config(
         app,
@@ -357,4 +358,4 @@ def start_hud_thread(bridge: HudBridge) -> threading.Thread:
     server = uvicorn.Server(server_config)
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
-    return thread
+    return thread, server

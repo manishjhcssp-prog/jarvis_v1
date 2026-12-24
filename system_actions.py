@@ -65,33 +65,48 @@ def _tap_vk(vk_code: int, times: int = 1, delay: float = 0.015) -> None:
             time.sleep(delay)
 
 
+_ps_cpu_primed = False
+_last_active_win_title = ""
+_last_active_win_at = 0.0
+_this_proc = psutil.Process(os.getpid())
+
+
 def get_system_status() -> dict[str, Any]:
-    """Return live CPU, RAM, disk, battery, and active window details."""
-    cpu = round(psutil.cpu_percent(interval=0.2), 1)
+    """Return live CPU, RAM, disk, battery, process RSS, thread count, and active window details."""
+    global _ps_cpu_primed, _last_active_win_title, _last_active_win_at
+    if not _ps_cpu_primed:
+        psutil.cpu_percent(interval=None)
+        _ps_cpu_primed = True
+    cpu = round(psutil.cpu_percent(interval=None), 1)
     mem = psutil.virtual_memory()
     disk = psutil.disk_usage("C:\\")
     battery = psutil.sensors_battery()
-    active_title = ""
-    try:
-        win = gw.getActiveWindow()
-        active_title = win.title if win else ""
-    except Exception:
-        active_title = ""
+    now_m = time.monotonic()
+    if now_m - _last_active_win_at >= 2.0:
+        _last_active_win_at = now_m
+        try:
+            win = gw.getActiveWindow()
+            _last_active_win_title = win.title if win else ""
+        except Exception:
+            _last_active_win_title = ""
 
     boot_ts = psutil.boot_time()
     uptime_hours = round((time.time() - boot_ts) / 3600.0, 1)
+    proc_rss_mb = round(_this_proc.memory_info().rss / (1024**2), 1)
 
     return {
         "cpu_percent": cpu,
         "memory_percent": round(mem.percent, 1),
         "memory_used_gb": round(mem.used / (1024**3), 2),
         "memory_total_gb": round(mem.total / (1024**3), 2),
+        "app_rss_mb": proc_rss_mb,
+        "thread_count": _this_proc.num_threads(),
         "disk_free_gb": round(disk.free / (1024**3), 1),
         "disk_percent": round(disk.percent, 1),
         "battery_percent": round(battery.percent) if battery else None,
         "battery_plugged": bool(battery.power_plugged) if battery else None,
         "uptime_hours": uptime_hours,
-        "active_window": active_title,
+        "active_window": _last_active_win_title,
         "local_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
 

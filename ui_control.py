@@ -276,6 +276,9 @@ def _append_log(
     }
     try:
         config.DATA_DIR.mkdir(parents=True, exist_ok=True)
+        if config.UI_ACTION_LOG_FILE.exists() and config.UI_ACTION_LOG_FILE.stat().st_size > 1_048_576:
+            lines = config.UI_ACTION_LOG_FILE.read_text(encoding="utf-8", errors="replace").splitlines()
+            config.UI_ACTION_LOG_FILE.write_text("\n".join(lines[-1000:]) + "\n", encoding="utf-8")
         with config.UI_ACTION_LOG_FILE.open("a", encoding="utf-8") as f:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
     except Exception:
@@ -1431,3 +1434,16 @@ def start_kill_switch_hotkey(on_trigger: Optional[Callable[[], None]] = None) ->
             return hotkeys
         except Exception:
             return None
+
+
+def stop_kill_switch_hotkey() -> None:
+    """Cleanly stop the global kill-switch listener thread on shutdown."""
+    global _HOTKEY_LISTENER
+    with _HOTKEY_LOCK:
+        listener = _HOTKEY_LISTENER
+        _HOTKEY_LISTENER = None
+    if listener is not None:
+        try:
+            listener.stop()
+        except Exception:
+            pass

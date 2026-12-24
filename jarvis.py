@@ -36,6 +36,10 @@ class JarvisApp:
         self._cmd_lock = threading.Lock()
         self._last_cmd_text: str = ""
         self._last_cmd_at: float = 0.0
+        self._ui_initialized: bool = False
+        self._hud_server = None
+        self._hud_thread: Optional[threading.Thread] = None
+        self._voice_thread: Optional[threading.Thread] = None
 
         self.brain = JarvisBrain()
         self.voice_out = audio.VoiceOutput(voice=self.brain.voice)
@@ -48,6 +52,14 @@ class JarvisApp:
         self._wire_hud()
         system_actions.register_timer_callback(self._on_timer_alert)
 
+    def _ensure_ui_control_started(self) -> None:
+        if self._ui_initialized or not config.UI_CONTROL_ENABLED:
+            return
+        self._ui_initialized = True
+        ui_control.clear_stale_stop_latch()
+        threading.Thread(target=ui_control.get_app_index, daemon=True).start()
+        ui_control.start_kill_switch_hotkey(on_trigger=self._stop_all)
+
     def _on_timer_alert(self, label: str, duration_seconds: int) -> None:
         if self.stop_event.is_set():
             return
@@ -55,10 +67,6 @@ class JarvisApp:
         msg = f"Reminder, sir: {label}." if label else f"Your {spoken_dur} timer is up, sir."
         console.print(f"\n[bold yellow]Jarvis (Timer):[/bold yellow] {msg}")
         self.hud.add_message("jarvis", msg, meta="timer")
-        if config.UI_CONTROL_ENABLED:
-            ui_control.clear_stale_stop_latch()
-            threading.Thread(target=ui_control.get_app_index, daemon=True).start()
-            ui_control.start_kill_switch_hotkey(on_trigger=self._stop_all)
 
         if self.enable_voice:
             audio.play_chime("done", blocking=False)
@@ -116,10 +124,6 @@ class JarvisApp:
         self.hud.set_voice(voice_id)
         msg = f"Voice calibrated to {voice_id}, sir."
         self.hud.add_message("jarvis", msg, meta="voice")
-        if config.UI_CONTROL_ENABLED:
-            ui_control.clear_stale_stop_latch()
-            threading.Thread(target=ui_control.get_app_index, daemon=True).start()
-            ui_control.start_kill_switch_hotkey(on_trigger=self._stop_all)
 
         if self.enable_voice:
             self.hud.set_state("SPEAKING", "Previewing voice...")
@@ -301,11 +305,6 @@ class JarvisApp:
         self.hud.set_state("IDLE", "Wake word active — say 'Hey Jarvis'")
         console.print("[bold green]Voice pipeline ready.[/bold green] Say [bold cyan]'Hey Jarvis'[/bold cyan] or press [bold]Enter[/bold] to speak.")
 
-        if config.UI_CONTROL_ENABLED:
-            ui_control.clear_stale_stop_latch()
-            threading.Thread(target=ui_control.get_app_index, daemon=True).start()
-            ui_control.start_kill_switch_hotkey(on_trigger=self._stop_all)
-
         if self.enable_voice:
             self.voice_out.speak("Jarvis systems are online, sir.")
 
@@ -406,7 +405,7 @@ class JarvisApp:
         )
 
         if self.enable_hud:
-            start_hud_thread(self.hud)
+            self._hud_thread, self._hud_server = start_hud_thread(self.hud)
             time.sleep(0.4)
             if open_hud:
                 system_actions.open_hud_window(hud_url)
@@ -414,18 +413,29 @@ class JarvisApp:
         # Keep dedicated Chrome Profile 14 (Browsentic) running whenever Jarvis is active
         threading.Thread(target=system_actions.ensure_jarvis_chrome_running, daemon=True).start()
 
-        if config.UI_CONTROL_ENABLED:
-            ui_control.clear_stale_stop_latch()
-            threading.Thread(target=ui_control.get_app_index, daemon=True).start()
-            ui_control.start_kill_switch_hotkey(on_trigger=self._stop_all)
+        self._ensure_ui_control_started()
 
         if self.enable_voice:
-            vt = threading.Thread(target=self._voice_loop, daemon=True)
-            vt.start()
+            self._voice_thread = threading.Thread(target=self._voice_loop, daemon=True)
+            self._voice_thread.start()
 
         self._console_loop()
+        self.shutdown()
+
+    def shutdown(self) -> None:
+        """Gracefully stop background workers, audio, hotkey listener, HUD server, and CLI worker."""
         self.stop_event.set()
         self.voice_out.stop()
+        if self._hud_server is not None:
+            try:
+                self._hud_server.should_exit = True
+            except Exception:
+                pass
+        ui_control.stop_kill_switch_hotkey()
+        if self._voice_thread is not None and self._voice_thread.is_alive():
+            self._voice_thread.join(timeout=2.0)
+        if self._hud_thread is not None and self._hud_thread.is_alive():
+            self._hud_thread.join(timeout=2.0)
         self.brain.close_persistent_agy()
         console.print("[cyan]Jarvis offline.[/cyan]")
 

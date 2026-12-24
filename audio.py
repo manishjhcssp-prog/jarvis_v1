@@ -617,6 +617,7 @@ class SpeechInput:
         self._vad = None
         self._wake_model_key: Optional[str] = None
         self._load_lock = threading.Lock()
+        self._mic_lock = threading.Lock()
         self.device_idx, self.native_sr, self.native_ch, self.device_label = _pick_input_config()
 
     def ensure_loaded(self) -> None:
@@ -735,81 +736,87 @@ class SpeechInput:
             speech_chunks = 0
             silence_chunks = 0
 
-            with sd.InputStream(
-                device=self.device_idx,
-                samplerate=self.native_sr,
-                channels=self.native_ch,
-                dtype="float32",
-                blocksize=native_chunk,
-            ) as stream:
-                while not stop_event.is_set() and not pause_event.is_set():
-                    if trigger_event.is_set():
-                        trigger_event.clear()
-                        return "manual", None
+            if not self._mic_lock.acquire(blocking=False):
+                time.sleep(0.08)
+                continue
+            try:
+                with sd.InputStream(
+                    device=self.device_idx,
+                    samplerate=self.native_sr,
+                    channels=self.native_ch,
+                    dtype="float32",
+                    blocksize=native_chunk,
+                ) as stream:
+                    while not stop_event.is_set() and not pause_event.is_set():
+                        if trigger_event.is_set():
+                            trigger_event.clear()
+                            return "manual", None
 
-                    frame_f32 = self._read_16k_frame(stream, native_chunk)
-                    rms = float(np.sqrt(np.mean(frame_f32 * frame_f32)))
-                    if on_level:
-                        on_level(min(1.0, rms * 8.0))
-
-                    pcm_i16 = agc.process_to_int16(frame_f32)
-                    # Silero VAD works on multiples of 640 samples (1280 = 2 * 640)
-                    vad_n = (len(pcm_i16) // 640) * 640
-                    vad_prob = float(self._vad.predict(pcm_i16[:vad_n], frame_size=640)) if vad_n >= 640 else 0.0
-                    vad_history.append(vad_prob)
-
-                    # Pad/trim to exact 1280 samples for OpenWakeWord
-                    oww_pcm = pcm_i16[:1280] if len(pcm_i16) >= 1280 else np.pad(pcm_i16, (0, 1280 - len(pcm_i16)))
-                    scores = self._oww.predict(oww_pcm)
-                    oww_score = float(scores.get(self._wake_model_key, 0.0))
-
-                    # Path 1: Fast OpenWakeWord trigger (gated by recent voice activity to prevent false fan triggers)
-                    if oww_score >= config.WAKEWORD_THRESHOLD and max(vad_history) >= 0.22:
-                        self._oww.reset()
-                        if on_debug:
-                            on_debug(f"Wake word triggered (oww={oww_score:.2f}, vad={max(vad_history):.2f})")
+                        frame_f32 = self._read_16k_frame(stream, native_chunk)
+                        rms = float(np.sqrt(np.mean(frame_f32 * frame_f32)))
                         if on_level:
-                            on_level(0.0)
-                        return "wake", None
+                            on_level(min(1.0, rms * 8.0))
 
-                    # Path 2: Silero-VAD segment capture -> Whisper fallback wake check
-                    is_voice = vad_prob >= config.VAD_SPEECH_THRESHOLD and rms >= config.MIN_SPEECH_RMS
-                    if not speech_active:
-                        pre_roll.append(frame_f32)
-                        if is_voice:
-                            speech_active = True
-                            speech_frames = list(pre_roll)
-                            speech_chunks = 1
-                            silence_chunks = 0
-                    else:
-                        speech_frames.append(frame_f32)
-                        if is_voice:
-                            speech_chunks += 1
-                            silence_chunks = 0
+                        pcm_i16 = agc.process_to_int16(frame_f32)
+                        # Silero VAD works on multiples of 640 samples (1280 = 2 * 640)
+                        vad_n = (len(pcm_i16) // 640) * 640
+                        vad_prob = float(self._vad.predict(pcm_i16[:vad_n], frame_size=640)) if vad_n >= 640 else 0.0
+                        vad_history.append(vad_prob)
+
+                        # Pad/trim to exact 1280 samples for OpenWakeWord
+                        oww_pcm = pcm_i16[:1280] if len(pcm_i16) >= 1280 else np.pad(pcm_i16, (0, 1280 - len(pcm_i16)))
+                        scores = self._oww.predict(oww_pcm)
+                        oww_score = float(scores.get(self._wake_model_key, 0.0))
+
+                        # Path 1: Fast OpenWakeWord trigger (gated by recent voice activity to prevent false fan triggers)
+                        if oww_score >= config.WAKEWORD_THRESHOLD and max(vad_history) >= 0.22:
+                            self._oww.reset()
+                            if on_debug:
+                                on_debug(f"Wake word triggered (oww={oww_score:.2f}, vad={max(vad_history):.2f})")
+                            if on_level:
+                                on_level(0.0)
+                            return "wake", None
+
+                        # Path 2: Silero-VAD segment capture -> Whisper fallback wake check
+                        is_voice = vad_prob >= config.VAD_SPEECH_THRESHOLD and rms >= config.MIN_SPEECH_RMS
+                        if not speech_active:
+                            pre_roll.append(frame_f32)
+                            if is_voice:
+                                speech_active = True
+                                speech_frames = list(pre_roll)
+                                speech_chunks = 1
+                                silence_chunks = 0
                         else:
-                            silence_chunks += 1
+                            speech_frames.append(frame_f32)
+                            if is_voice:
+                                speech_chunks += 1
+                                silence_chunks = 0
+                            else:
+                                silence_chunks += 1
 
-                        # End of idle utterance (after >= 0.72s silence or max 6.5s) -> check if it started with "Hey Jarvis"
-                        if (silence_chunks >= 9) or len(speech_frames) >= 82:
-                            segment = np.concatenate(speech_frames)
-                            speech_active = False
-                            speech_frames = []
-                            min_speech = speech_chunks >= 4  # at least ~320 ms voiced speech
-                            speech_chunks = 0
-                            silence_chunks = 0
+                            # End of idle utterance (after >= 0.72s silence or max 6.5s) -> check if it started with "Hey Jarvis"
+                            if (silence_chunks >= 9) or len(speech_frames) >= 82:
+                                segment = np.concatenate(speech_frames)
+                                speech_active = False
+                                speech_frames = []
+                                min_speech = speech_chunks >= 4  # at least ~320 ms voiced speech
+                                speech_chunks = 0
+                                silence_chunks = 0
 
-                            if min_speech:
-                                text = self.transcribe(segment)
-                                if on_debug and text:
-                                    on_debug(f"Heard: {text!r} (oww={oww_score:.2f})")
-                                match = WAKE_PHRASE_RE.match(text)
-                                if match:
-                                    trailing = match.group(1).strip()
-                                    if on_level:
-                                        on_level(0.0)
-                                    if len(trailing) >= 3:
-                                        return "command", trailing
-                                    return "wake", None
+                                if min_speech:
+                                    text = self.transcribe(segment)
+                                    if on_debug and text:
+                                        on_debug(f"Heard: {text!r} (oww={oww_score:.2f})")
+                                    match = WAKE_PHRASE_RE.match(text)
+                                    if match:
+                                        trailing = match.group(1).strip()
+                                        if on_level:
+                                            on_level(0.0)
+                                        if len(trailing) >= 3:
+                                            return "command", trailing
+                                        return "wake", None
+            finally:
+                self._mic_lock.release()
 
         return "stop", None
 
@@ -842,57 +849,62 @@ class SpeechInput:
         stop_words = {"stop", "quiet", "shut up", "silence", "stop speaking", "cancel", "jarvis stop"}
 
         try:
-            with sd.InputStream(
-                device=self.device_idx,
-                samplerate=self.native_sr,
-                channels=self.native_ch,
-                dtype="float32",
-                blocksize=native_chunk,
-            ) as stream:
-                while is_active():
-                    frame_f32 = self._read_16k_frame(stream, native_chunk)
-                    rms = float(np.sqrt(np.mean(frame_f32 * frame_f32)))
-                    pcm_i16 = agc.process_to_int16(frame_f32)
-                    vad_n = (len(pcm_i16) // 640) * 640
-                    vad_prob = float(self._vad.predict(pcm_i16[:vad_n], frame_size=640)) if vad_n >= 640 else 0.0
-                    vad_history.append(vad_prob)
+            if not self._mic_lock.acquire(timeout=0.5):
+                return None
+            try:
+                with sd.InputStream(
+                    device=self.device_idx,
+                    samplerate=self.native_sr,
+                    channels=self.native_ch,
+                    dtype="float32",
+                    blocksize=native_chunk,
+                ) as stream:
+                    while is_active():
+                        frame_f32 = self._read_16k_frame(stream, native_chunk)
+                        rms = float(np.sqrt(np.mean(frame_f32 * frame_f32)))
+                        pcm_i16 = agc.process_to_int16(frame_f32)
+                        vad_n = (len(pcm_i16) // 640) * 640
+                        vad_prob = float(self._vad.predict(pcm_i16[:vad_n], frame_size=640)) if vad_n >= 640 else 0.0
+                        vad_history.append(vad_prob)
 
-                    oww_pcm = pcm_i16[:1280] if len(pcm_i16) >= 1280 else np.pad(pcm_i16, (0, 1280 - len(pcm_i16)))
-                    scores = self._oww.predict(oww_pcm)
-                    oww_score = float(scores.get(self._wake_model_key, 0.0))
+                        oww_pcm = pcm_i16[:1280] if len(pcm_i16) >= 1280 else np.pad(pcm_i16, (0, 1280 - len(pcm_i16)))
+                        scores = self._oww.predict(oww_pcm)
+                        oww_score = float(scores.get(self._wake_model_key, 0.0))
 
-                    if oww_score >= barge_oww_thresh and max(vad_history) >= 0.25:
-                        self._oww.reset()
-                        return "wake"
+                        if oww_score >= barge_oww_thresh and max(vad_history) >= 0.25:
+                            self._oww.reset()
+                            return "wake"
 
-                    # Higher energy gate so speaker echo doesn't trigger short-word stop check
-                    is_loud_voice = vad_prob >= 0.50 and rms >= max(0.018, config.MIN_SPEECH_RMS * 4.0)
-                    if not speech_active:
-                        pre_roll.append(frame_f32)
-                        if is_loud_voice:
-                            speech_active = True
-                            speech_frames = list(pre_roll)
-                            speech_chunks = 1
-                            silence_chunks = 0
-                    else:
-                        speech_frames.append(frame_f32)
-                        if is_loud_voice:
-                            speech_chunks += 1
-                            silence_chunks = 0
+                        # Higher energy gate so speaker echo doesn't trigger short-word stop check
+                        is_loud_voice = vad_prob >= 0.50 and rms >= max(0.018, config.MIN_SPEECH_RMS * 4.0)
+                        if not speech_active:
+                            pre_roll.append(frame_f32)
+                            if is_loud_voice:
+                                speech_active = True
+                                speech_frames = list(pre_roll)
+                                speech_chunks = 1
+                                silence_chunks = 0
                         else:
-                            silence_chunks += 1
+                            speech_frames.append(frame_f32)
+                            if is_loud_voice:
+                                speech_chunks += 1
+                                silence_chunks = 0
+                            else:
+                                silence_chunks += 1
 
-                        if (silence_chunks >= 5 or len(speech_frames) >= 24) and speech_chunks >= 2:
-                            segment = np.concatenate(speech_frames)
-                            speech_active = False
-                            speech_frames = []
-                            speech_chunks = 0
-                            silence_chunks = 0
-                            text = self.transcribe(segment).lower().strip(" .,!?")
-                            if text in stop_words:
-                                return "stop"
-                            if WAKE_PHRASE_RE.match(text):
-                                return "wake"
+                            if (silence_chunks >= 5 or len(speech_frames) >= 24) and speech_chunks >= 2:
+                                segment = np.concatenate(speech_frames)
+                                speech_active = False
+                                speech_frames = []
+                                speech_chunks = 0
+                                silence_chunks = 0
+                                text = self.transcribe(segment).lower().strip(" .,!?")
+                                if text in stop_words:
+                                    return "stop"
+                                if WAKE_PHRASE_RE.match(text):
+                                    return "wake"
+            finally:
+                self._mic_lock.release()
         except Exception:
             return None
         return None
@@ -922,7 +934,7 @@ class SpeechInput:
         silence_elapsed = 0.0
         elapsed = 0.0
 
-        with sd.InputStream(
+        with self._mic_lock, sd.InputStream(
             device=self.device_idx,
             samplerate=self.native_sr,
             channels=self.native_ch,
@@ -972,10 +984,13 @@ class SpeechInput:
         return audio
 
     def _fallback_to_cpu_whisper(self) -> None:
-        """Reload Whisper on CPU (int8) if GPU inference fails at runtime."""
+        """Release existing Whisper model and reload on CPU (int8) if GPU inference fails at runtime."""
+        import gc
         from faster_whisper import WhisperModel
 
         with self._load_lock:
+            self._whisper = None
+            gc.collect()
             for local_only in (True, False):
                 try:
                     self._whisper = WhisperModel(
