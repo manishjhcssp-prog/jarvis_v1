@@ -307,6 +307,8 @@ export async function mountAvatar(container, opts = {}) {
   let rafId = null;
   let lastDrawMs = 0;
   let elapsed = 0;
+  let frameCount = 0;
+  let lastRenderMs = 0;
 
   // Audio / lip sync
   let rawLevel = 0;
@@ -355,9 +357,11 @@ export async function mountAvatar(container, opts = {}) {
   function renderFrame(delta) {
     elapsed += delta;
 
-    // Smooth rim/fill lights toward active CSS theme/state color
-    rimLight.color.lerp(targetRim, Math.min(1, delta * 4));
-    fillLight.color.lerp(targetFill, Math.min(1, delta * 4));
+    // Smooth rim/fill lights toward active CSS theme/state color (skip once converged)
+    const rimDist = Math.abs(rimLight.color.r - targetRim.r) + Math.abs(rimLight.color.g - targetRim.g) + Math.abs(rimLight.color.b - targetRim.b);
+    if (rimDist > 0.003) rimLight.color.lerp(targetRim, Math.min(1, delta * 4));
+    const fillDist = Math.abs(fillLight.color.r - targetFill.r) + Math.abs(fillLight.color.g - targetFill.g) + Math.abs(fillLight.color.b - targetFill.b);
+    if (fillDist > 0.003) fillLight.color.lerp(targetFill, Math.min(1, delta * 4));
 
     // Random blink (every 2-6s, ~150ms)
     let blinkTarget = 0;
@@ -457,6 +461,7 @@ export async function mountAvatar(container, opts = {}) {
     exprWeights.relaxed = lerp(exprWeights.relaxed, tRelaxed, eBlend);
     exprWeights.sad = lerp(exprWeights.sad, tSad, eBlend);
     for (const k of MOUTH_KEYS) {
+      if (!mouthActive && exprWeights[k] === 0 && tMouth[k] === 0) continue;
       exprWeights[k] = lerp(exprWeights[k], tMouth[k], state === 'speaking' ? 0.45 : 0.25);
       setExpr(k, exprWeights[k]);
     }
@@ -504,19 +509,28 @@ export async function mountAvatar(container, opts = {}) {
     renderer.render(scene, camera);
   }
 
+  function currentFpsInterval() {
+    if (effectsMode === 'low') return 33; // ~30fps on Low
+    if (state === 'idle' || state === 'killed') return 33; // ~30fps when idle/killed
+    return 0; // full frame rate for speaking/listening/thinking/acting
+  }
+
   function tick(now) {
     if (!running || disposed || document.hidden) {
       rafId = null;
       return;
     }
-    const minInterval = effectsMode === 'low' ? 33 : 0; // cap ~30fps on Low
+    const minInterval = currentFpsInterval();
     if (minInterval > 0 && now - lastDrawMs < minInterval) {
       rafId = requestAnimationFrame(tick);
       return;
     }
     lastDrawMs = now;
+    const t0 = performance.now();
     const delta = Math.min(0.05, clock.getDelta());
     renderFrame(delta);
+    lastRenderMs = +(performance.now() - t0).toFixed(2);
+    frameCount++;
     rafId = requestAnimationFrame(tick);
   }
 
@@ -576,6 +590,7 @@ export async function mountAvatar(container, opts = {}) {
       if (effectsMode === 'off' && !disposed) renderFrame(0.016);
     },
     debugInfo() {
+      const minInterval = currentFpsInterval();
       return {
         state,
         metaVersion,
@@ -584,6 +599,9 @@ export async function mountAvatar(container, opts = {}) {
         aa: exprWeights.aa,
         oh: exprWeights.oh,
         smoothLevel,
+        frameCount,
+        lastRenderMs,
+        fpsCap: effectsMode === 'off' ? 0 : (minInterval > 0 ? Math.round(1000 / minInterval) : 60),
         running,
         disposed,
       };

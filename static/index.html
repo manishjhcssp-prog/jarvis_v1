@@ -885,6 +885,14 @@
     const connDot = document.getElementById('connDot');
     const jumpLatestBtn = document.getElementById('jumpLatestBtn');
     const fpsDebugEl = document.getElementById('fpsDebug');
+    const orbVignetteEl = document.getElementById('orbVignette');
+    const stateLabelEl = document.getElementById('stateLabel');
+    const actingBannerEl = document.getElementById('actingBanner');
+    const actingBannerTextEl = document.getElementById('actingBannerText');
+    const uiFeedEl = document.getElementById('uiFeed');
+    const feedCountEl = document.getElementById('feedCount');
+    const sendBtnEl = document.getElementById('sendBtn');
+    const micBtnEl = document.getElementById('micBtn');
     if (isDebug) fpsDebugEl.style.display = 'block';
 
     let ws = null;
@@ -899,8 +907,11 @@
     let activeToolName = '';
     let activeToolTyped = '';
     let toolTypeTimer = null;
+    let actingBannerTimer = null;
     let errorTimer = null;
     let rafId = null;
+    let tweenRafId = null;
+    let lastBgDrawTs = 0;
     let avatarMode = 'orb';
     let avatarCtrl = null;
     let avatarLoading = false;
@@ -908,6 +919,7 @@
     let idleLowPower = false;
     const seenMessageIds = new Set();
     const feedItems = new Map();
+    const activeTweens = new Map();
     const SUGGESTIONS = [
       'Open YouTube and play music',
       "What's on my screen?",
@@ -1267,25 +1279,52 @@
       sctx.stroke();
     }
 
+    function stepTweens(now) {
+      if (activeTweens.size === 0) return;
+      for (const [valId, tw] of activeTweens.entries()) {
+        const p = Math.min(1, (now - tw.start) / tw.dur);
+        const cur = tw.from + (tw.to - tw.from) * p;
+        statTweens[valId] = cur;
+        tw.el.textContent = `${tw.suffix === '%' ? cur.toFixed(1).replace(/\.0$/, '') : Math.round(cur)}${tw.suffix}`;
+        if (p >= 1) activeTweens.delete(valId);
+      }
+    }
+
+    function runStandaloneTweens(now) {
+      if (document.visibilityState === 'hidden' || effectsMode === 'off') {
+        tweenRafId = null;
+        return;
+      }
+      stepTweens(now);
+      if (activeTweens.size > 0 && !rafId) {
+        tweenRafId = requestAnimationFrame(runStandaloneTweens);
+      } else {
+        tweenRafId = null;
+      }
+    }
+
     function tweenNumber(valId, targetNum, suffix) {
       const el = document.getElementById(valId);
       if (!el) return;
       const prev = statTweens[valId] ?? targetNum;
-      if (effectsMode === 'off' || Math.abs(prev - targetNum) < 0.2) {
+      if (effectsMode === 'off' || document.visibilityState === 'hidden' || Math.abs(prev - targetNum) < 0.2) {
+        activeTweens.delete(valId);
         statTweens[valId] = targetNum;
         el.textContent = `${Math.round(targetNum * 10) / 10}${suffix}`;
         return;
       }
-      const start = performance.now();
-      const dur = 320;
-      const run = (now) => {
-        const p = Math.min(1, (now - start) / dur);
-        const cur = prev + (targetNum - prev) * p;
-        statTweens[valId] = cur;
-        el.textContent = `${suffix === '%' ? cur.toFixed(1).replace(/\.0$/, '') : Math.round(cur)}${suffix}`;
-        if (p < 1) requestAnimationFrame(run);
-      };
-      requestAnimationFrame(run);
+      activeTweens.set(valId, {
+        el,
+        from: prev,
+        to: targetNum,
+        suffix,
+        start: performance.now(),
+        dur: 320,
+      });
+      // Reuse sharedAnimationLoop when active; otherwise use a single shared tween rAF
+      if (!rafId && !tweenRafId) {
+        tweenRafId = requestAnimationFrame(runStandaloneTweens);
+      }
     }
 
     function applyMetric(pillId, valId, num, suffix = '%') {
@@ -1340,8 +1379,9 @@
       chipTxt.textContent = uiDisabled ? 'PC CONTROL: KILLED' : 'PC CONTROL: ARMED';
       flashEl(chip);
       if (uiDisabled) {
+        if (actingBannerTimer) { clearTimeout(actingBannerTimer); actingBannerTimer = null; }
         setOrbState('KILLED');
-        document.getElementById('actingBanner').classList.remove('show');
+        actingBannerEl.classList.remove('show');
       } else if (currentOrbState === 'killed') {
         setOrbState('IDLE');
       }
@@ -1350,49 +1390,12 @@
     // Stage 5: Action Feed
     function clearFeed() {
       feedItems.clear();
-      const feed = document.getElementById('uiFeed');
-      feed.innerHTML = '<div class="ui-feed-empty" id="uiFeedEmpty">No tool activity yet.</div>';
-      document.getElementById('feedCount').textContent = '0';
+      uiFeedEl.innerHTML = '<div class="ui-feed-empty" id="uiFeedEmpty">No tool activity yet.</div>';
+      feedCountEl.textContent = '0';
     }
 
-    function upsertToolEvent(ev) {
-      const feed = document.getElementById('uiFeed');
-      const empty = document.getElementById('uiFeedEmpty');
-      if (empty) empty.remove();
-
-      const id = ev.id || `${ev.started_at || Date.now()}_${ev.name}_${Math.random()}`;
-      let item = feedItems.get(id);
-      const isNew = !item;
-      if (!item) {
-        item = document.createElement('div');
-        item.onclick = () => item.classList.toggle('expanded');
-        feed.appendChild(item);
-        feedItems.set(id, item);
-        while (feed.children.length > 100) {
-          const first = feed.firstElementChild;
-          if (!first) break;
-          for (const [k, v] of feedItems.entries()) {
-            if (v === first) { feedItems.delete(k); break; }
-          }
-          first.remove();
-        }
-      }
-      const status = (ev.status || 'success').toLowerCase();
-      const wasExpanded = item.classList.contains('expanded');
-      item.className = `ui-feed-item ${status}` + (wasExpanded ? ' expanded' : '') + (isNew ? ' flash-new' : '') + ((status === 'failed' || status === 'blocked') ? ' fail-shake' : '');
-
-      const ts = (ev.started_at || '').slice(-8) || new Date().toTimeString().slice(0, 8);
-      const dur = ev.duration_ms != null ? `${Math.round(ev.duration_ms)}ms` : '';
-      const rawDetail = `${ev.args_summary || ''}${ev.detail ? '\n' + ev.detail : ''}`.trim();
-      const trunc = rawDetail.length > 2000;
-      const shownDetail = trunc ? rawDetail.slice(0, 2000) + '...' : rawDetail;
-
-      item.innerHTML = '';
-      const row = document.createElement('div');
-      row.className = 'ui-feed-row';
-      const tsEl = document.createElement('span');
-      tsEl.className = 'ui-feed-ts';
-
+    function setFeedStatusIcon(tsEl, status, ts) {
+      tsEl.textContent = '';
       if (status === 'running') {
         const sp = document.createElement('span');
         sp.className = 'spin-icon';
@@ -1410,51 +1413,107 @@
         svg.appendChild(path);
         tsEl.append(svg, document.createTextNode(ts));
       }
+    }
 
-      const sumEl = document.createElement('span');
-      sumEl.className = 'ui-feed-summary';
-      sumEl.textContent = `${ev.name} ${ev.args_summary ? '· ' + ev.args_summary : ''}`;
-      const durEl = document.createElement('span');
-      durEl.className = 'ui-feed-dur';
-      durEl.textContent = dur;
-      row.append(tsEl, sumEl, durEl);
+    function upsertToolEvent(ev) {
+      const feed = uiFeedEl;
+      const empty = document.getElementById('uiFeedEmpty');
+      if (empty) empty.remove();
 
-      const detWrap = document.createElement('div');
-      detWrap.className = 'ui-feed-detail-wrap';
-      const detEl = document.createElement('div');
-      detEl.className = 'ui-feed-detail';
-      detEl.textContent = shownDetail || '(no details)';
-      if (trunc) {
-        const more = document.createElement('button');
-        more.className = 'mini-btn';
-        more.style.marginTop = '6px';
-        more.textContent = 'Show more';
-        more.onclick = (e) => { e.stopPropagation(); detEl.textContent = rawDetail; };
-        detEl.appendChild(document.createElement('br'));
-        detEl.appendChild(more);
+      const id = ev.id || `${ev.started_at || Date.now()}_${ev.name}_${Math.random()}`;
+      let item = feedItems.get(id);
+      const isNew = !item;
+      if (!item) {
+        item = document.createElement('div');
+        item.onclick = () => item.classList.toggle('expanded');
+
+        const row = document.createElement('div');
+        row.className = 'ui-feed-row';
+        const tsEl = document.createElement('span');
+        tsEl.className = 'ui-feed-ts';
+        const sumEl = document.createElement('span');
+        sumEl.className = 'ui-feed-summary';
+        const durEl = document.createElement('span');
+        durEl.className = 'ui-feed-dur';
+        row.append(tsEl, sumEl, durEl);
+
+        const detWrap = document.createElement('div');
+        detWrap.className = 'ui-feed-detail-wrap';
+        const detEl = document.createElement('div');
+        detEl.className = 'ui-feed-detail';
+        detWrap.appendChild(detEl);
+
+        item.append(row, detWrap);
+        item._refs = { tsEl, sumEl, durEl, detEl, status: null, ts: null, detail: null };
+        feed.appendChild(item);
+        feedItems.set(id, item);
+        while (feed.children.length > 100) {
+          const first = feed.firstElementChild;
+          if (!first) break;
+          for (const [k, v] of feedItems.entries()) {
+            if (v === first) { feedItems.delete(k); break; }
+          }
+          first.remove();
+        }
+        feedCountEl.textContent = String(feed.children.length);
       }
-      detWrap.appendChild(detEl);
-      item.append(row, detWrap);
-      document.getElementById('feedCount').textContent = String(feed.children.length);
-      feed.scrollTop = feed.scrollHeight;
+
+      const refs = item._refs;
+      const status = (ev.status || 'success').toLowerCase();
+      const wasExpanded = item.classList.contains('expanded');
+      item.className = `ui-feed-item ${status}` + (wasExpanded ? ' expanded' : '') + (isNew ? ' flash-new' : '') + ((status === 'failed' || status === 'blocked') ? ' fail-shake' : '');
+
+      const ts = (ev.started_at || '').slice(-8) || new Date().toTimeString().slice(0, 8);
+      if (refs.status !== status || refs.ts !== ts) {
+        setFeedStatusIcon(refs.tsEl, status, ts);
+        refs.status = status;
+        refs.ts = ts;
+      }
+
+      const nextSummary = `${ev.name} ${ev.args_summary ? '· ' + ev.args_summary : ''}`;
+      if (refs.sumEl.textContent !== nextSummary) refs.sumEl.textContent = nextSummary;
+
+      const nextDur = ev.duration_ms != null ? `${Math.round(ev.duration_ms)}ms` : '';
+      if (refs.durEl.textContent !== nextDur) refs.durEl.textContent = nextDur;
+
+      const rawDetail = `${ev.args_summary || ''}${ev.detail ? '\n' + ev.detail : ''}`.trim();
+      if (refs.detail !== rawDetail) {
+        refs.detail = rawDetail;
+        const trunc = rawDetail.length > 2000;
+        const shownDetail = trunc ? rawDetail.slice(0, 2000) + '...' : rawDetail;
+        refs.detEl.textContent = shownDetail || '(no details)';
+        if (trunc) {
+          const more = document.createElement('button');
+          more.className = 'mini-btn';
+          more.style.marginTop = '6px';
+          more.textContent = 'Show more';
+          more.onclick = (e) => { e.stopPropagation(); refs.detEl.textContent = rawDetail; };
+          refs.detEl.appendChild(document.createElement('br'));
+          refs.detEl.appendChild(more);
+        }
+      }
+      if (isNew) feed.scrollTop = feed.scrollHeight;
 
       const isPcTool = /^(desktop_|ui_|launch_app|read_window_text|screenshot_window|close_window_guarded)/.test(ev.name || '');
       if (isPcTool && status === 'running' && !uiDisabled) {
+        if (actingBannerTimer) { clearTimeout(actingBannerTimer); actingBannerTimer = null; }
         setActiveToolName(ev.name);
         setOrbState('ACTING');
-        document.getElementById('actingBannerText').textContent = `ACTING ON PC — ${ev.name}`;
-        document.getElementById('actingBanner').classList.add('show');
+        actingBannerTextEl.textContent = `ACTING ON PC — ${ev.name}`;
+        actingBannerEl.classList.add('show');
       } else if (isPcTool && status !== 'running') {
         activeToolName = '';
-        setTimeout(() => {
-          if (!activeToolName) document.getElementById('actingBanner').classList.remove('show');
+        if (actingBannerTimer) clearTimeout(actingBannerTimer);
+        actingBannerTimer = setTimeout(() => {
+          actingBannerTimer = null;
+          if (!activeToolName) actingBannerEl.classList.remove('show');
         }, 1200);
       }
     }
 
     function setActiveToolName(name) {
       activeToolName = name || '';
-      if (toolTypeTimer) clearInterval(toolTypeTimer);
+      if (toolTypeTimer) { clearInterval(toolTypeTimer); toolTypeTimer = null; }
       if (!activeToolName) { activeToolTyped = ''; return; }
       let i = 0;
       activeToolTyped = '';
@@ -1462,9 +1521,12 @@
         i++;
         activeToolTyped = activeToolName.slice(0, i);
         if (currentOrbState === 'acting') {
-          document.getElementById('stateLabel').textContent = `ACTING · ${activeToolTyped}`;
+          stateLabelEl.textContent = `ACTING · ${activeToolTyped}`;
         }
-        if (i >= activeToolName.length) clearInterval(toolTypeTimer);
+        if (i >= activeToolName.length) {
+          clearInterval(toolTypeTimer);
+          toolTypeTimer = null;
+        }
       }, 30);
     }
 
@@ -1780,8 +1842,9 @@
         return;
       }
       if (now - lastUserActivity > 60000) idleLowPower = true;
-      const minInterval = (effectsMode === 'low' || idleLowPower) ? 50 : 0; // 20fps cap in low-power
-      if (now - lastDrawTs < minInterval) {
+      // Cap idle orb to ~30fps (33ms) and low-power/low-effects to ~20fps (50ms); full fps when active
+      const minInterval = (effectsMode === 'low' || idleLowPower) ? 50 : (currentOrbState === 'idle' || currentOrbState === 'killed') ? 33 : 0;
+      if (minInterval > 0 && now - lastDrawTs < minInterval) {
         rafId = requestAnimationFrame(sharedAnimationLoop);
         return;
       }
@@ -1790,6 +1853,9 @@
       lastFrameTs = now;
       lastDrawTs = now;
       anim.t += dt;
+
+      // Drive any active stat number tweens from the single shared rAF loop
+      stepTweens(now);
 
       // Eased 600ms state transition
       const tp = Math.min(1, (now - anim.transStart) / anim.transDur);
@@ -1802,13 +1868,21 @@
       // Smooth mouse parallax
       mouse.nx += (mouse.tx - mouse.nx) * 0.1;
       mouse.ny += (mouse.ty - mouse.ny) * 0.1;
-      document.getElementById('orbVignette').style.transform = `translate(${(mouse.nx * 5).toFixed(1)}px, ${(mouse.ny * 5).toFixed(1)}px)`;
+      if (orbVignetteEl) {
+        orbVignetteEl.style.transform = `translate(${(mouse.nx * 5).toFixed(1)}px, ${(mouse.ny * 5).toFixed(1)}px)`;
+      }
 
-      drawBackground(now, dt);
+      // Throttle background dot-grid redraws when idle or low-effects (no visual loss)
+      const bgMinInterval = (dataPulses.length > 0) ? 0 : (effectsMode === 'low' || idleLowPower) ? 100 : (currentOrbState === 'idle' || currentOrbState === 'killed') ? 66 : 33;
+      if (now - lastBgDrawTs >= bgMinInterval) {
+        const bgDt = lastBgDrawTs > 0 ? Math.min(0.15, (now - lastBgDrawTs) / 1000) : dt;
+        lastBgDrawTs = now;
+        drawBackground(now, bgDt);
+      }
       drawOrb(now, dt);
 
-      // Auto-downgrade High -> Medium if avg frame time > 24ms over 3s
-      if (effectsMode === 'high' && !idleLowPower && frameMs < 200) {
+      // Auto-downgrade High -> Medium if avg frame time > 24ms over 3s (only when uncapped)
+      if (effectsMode === 'high' && !idleLowPower && minInterval === 0 && frameMs < 200) {
         slowFrameSum += frameMs;
         slowFrameCount++;
         if (now - slowWinStart >= 3000) {
@@ -1834,9 +1908,16 @@
     }
 
     document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible' && effectsMode !== 'off' && avatarMode !== 'character' && !rafId) {
-        lastFrameTs = performance.now();
-        rafId = requestAnimationFrame(sharedAnimationLoop);
+      if (document.visibilityState === 'hidden') {
+        if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
+        if (tweenRafId) { cancelAnimationFrame(tweenRafId); tweenRafId = null; }
+      } else if (document.visibilityState === 'visible' && effectsMode !== 'off') {
+        if (avatarMode !== 'character' && !rafId) {
+          lastFrameTs = performance.now();
+          rafId = requestAnimationFrame(sharedAnimationLoop);
+        } else if (activeTweens.size > 0 && !tweenRafId && !rafId) {
+          tweenRafId = requestAnimationFrame(runStandaloneTweens);
+        }
       }
     });
 
@@ -2078,13 +2159,17 @@
     wakeToggle.onclick = () => sendAction('toggle_wake', { enabled: !wakeEnabled });
 
     renderEmptyState();
-    applyEffectsMode(effectsMode, true);
-    runBootSequence();
     const savedAvatar = localStorage.getItem('jarvis_hud_avatar') || 'orb';
     if (savedAvatar === 'character') {
+      avatarMode = 'character';
+      document.body.dataset.avatar = 'character';
+      applyEffectsMode(effectsMode, true);
+      runBootSequence();
       setAvatarMode('character', false);
     } else {
       document.body.dataset.avatar = 'orb';
+      applyEffectsMode(effectsMode, true);
+      runBootSequence();
     }
 
     // Stage 8: ?demo=1 cycles states every 4s and fires sample chat, feed, and toast events
