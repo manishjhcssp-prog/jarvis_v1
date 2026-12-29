@@ -28,6 +28,7 @@ _POWER_VERB_RE = re.compile(
     r"(?:\b(?:shut\s*down|shutdown|power\s*(?:off|down)|turn\s*off|switch\s*off|reboot|restart|hibernate|sleep)\b|\bshut\b.*\bdown\b|\b(?:turn|switch|power)\b.*\b(?:off|down)\b)"
 )
 _POWER_OBJ_RE = re.compile(r"\b(pc|computer|laptop|machine|system|windows)\b")
+_NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
 _SECRET_RE = re.compile(
     r"(?:AIza[0-9A-Za-z_\-]{20,}|sk-[0-9A-Za-z_\-]{16,}|Bearer\s+[0-9A-Za-z._\-]{16,}|(?:api[_\-]?key|token|secret)\s*[:=]\s*['\"]?[^\s'\"]{8,})",
     re.IGNORECASE,
@@ -178,6 +179,7 @@ class JarvisBrain:
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     timeout=4,
+                    creationflags=_NO_WINDOW_FLAGS,
                 )
                 return
             except Exception:
@@ -231,6 +233,7 @@ class JarvisBrain:
                 capture_output=True,
                 text=True,
                 timeout=6,
+                creationflags=_NO_WINDOW_FLAGS,
             )
             latency_ms = round((time.perf_counter() - t0) * 1000)
             version = (proc.stdout or proc.stderr or "").strip().splitlines()[0] if (proc.stdout or proc.stderr) else "agy"
@@ -1038,6 +1041,7 @@ class JarvisBrain:
                         encoding="utf-8",
                         errors="replace",
                         bufsize=1,
+                        creationflags=_NO_WINDOW_FLAGS,
                     )
                     q: queue.Queue[Optional[str]] = queue.Queue()
 
@@ -1197,6 +1201,7 @@ class JarvisBrain:
                 encoding="utf-8",
                 errors="replace",
                 bufsize=1,
+                creationflags=_NO_WINDOW_FLAGS,
             )
         except FileNotFoundError:
             return BrainReply(
