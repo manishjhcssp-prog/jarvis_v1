@@ -112,6 +112,59 @@ CHROME_PROFILE_DIR = os.environ.get("JARVIS_CHROME_PROFILE", "Profile 14")
 # Persistence
 MEMORY_FILE = DATA_DIR / "memory.json"
 SESSION_FILE = DATA_DIR / "session.json"
+VOICE_MODE_FILE = DATA_DIR / "voice_mode.json"
+
+# Voice / Brain Mode: "agy" (default local Whisper + agy + TTS) | "api" (Gemini Live)
+DEFAULT_VOICE_MODE = "agy"
+GEMINI_LIVE_MODEL = os.environ.get("JARVIS_LIVE_MODEL", "gemini-4-live")
+GEMINI_LIVE_FALLBACK_MODEL = os.environ.get("JARVIS_LIVE_FALLBACK_MODEL", "gemini-3.8-live")
+GEMINI_LIVE_IDLE_TIMEOUT = float(os.environ.get("JARVIS_LIVE_IDLE_TIMEOUT", "20"))
+GEMINI_LIVE_OUT_SAMPLE_RATE = 24000
+GEMINI_API_KEY_FILE = (
+    Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+    / "JARVIS"
+    / "gemini_api_key.txt"
+)
+
+
+def load_gemini_api_key() -> str:
+    """Read Gemini API key from env or %LOCALAPPDATA%\\JARVIS\\gemini_api_key.txt."""
+    env_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
+    if env_key:
+        return env_key
+    try:
+        if GEMINI_API_KEY_FILE.is_file():
+            return GEMINI_API_KEY_FILE.read_text(encoding="utf-8").strip()
+    except Exception:
+        pass
+    return ""
+
+
+def load_voice_mode() -> str:
+    """Load persisted HUD mode ('agy' or 'api'), defaulting to 'agy'."""
+    try:
+        if VOICE_MODE_FILE.is_file():
+            import json
+            data = json.loads(VOICE_MODE_FILE.read_text(encoding="utf-8"))
+            mode = str((data or {}).get("mode", "")).strip().lower()
+            if mode in ("agy", "api"):
+                return mode
+    except Exception:
+        pass
+    return DEFAULT_VOICE_MODE
+
+
+def save_voice_mode(mode: str) -> None:
+    """Persist HUD mode atomically."""
+    clean = "api" if str(mode).strip().lower() == "api" else "agy"
+    try:
+        import json
+        VOICE_MODE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = VOICE_MODE_FILE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps({"mode": clean}, indent=2), encoding="utf-8")
+        os.replace(tmp, VOICE_MODE_FILE)
+    except Exception:
+        pass
 
 # Universal UI Control (App Discovery + Windows UIA + Kill Switch)
 UI_CONTROL_ENABLED = os.environ.get("JARVIS_UI_CONTROL", "1").strip().lower() not in {"0", "false", "no", "off"}

@@ -21,6 +21,7 @@ import audio
 from brain import JarvisBrain
 import config
 from hud_server import HudBridge, start_hud_thread
+import live_voice
 import system_actions
 import ui_control
 
@@ -122,6 +123,10 @@ class JarvisApp:
         self.hud.model = self.brain.model
         self.hud.voice = self.brain.voice
         self.hud.wake_enabled = enable_voice
+        self._voice_mode: str = config.load_voice_mode()
+        self.hud.voice_mode = self._voice_mode
+        self._live_session: Optional[live_voice.GeminiLiveSession] = None
+        self._live_lock = threading.Lock()
 
         self._wire_hud()
         system_actions.register_timer_callback(self._on_timer_alert)
@@ -167,13 +172,78 @@ class JarvisApp:
         self.hud.on_toggle_wake = self._set_wake_enabled
         self.hud.on_change_model = self._set_model
         self.hud.on_change_voice = self._set_voice
+        self.hud.on_change_voice_mode = self._set_voice_mode
         self.hud.on_reset_session = self._reset_session
         self.hud.on_check_connection = self.brain.check_cli_connection
 
+    def _stop_live_session(self) -> None:
+        with self._live_lock:
+            sess = self._live_session
+            self._live_session = None
+        if sess is not None:
+            sess.stop()
+
     def _stop_all(self) -> None:
+        self._stop_live_session()
         self.voice_out.stop()
         self.brain.cancel_current()
         self.hud.set_state("IDLE", "Task stopped")
+
+    def _set_voice_mode(self, mode: str) -> None:
+        target = "api" if str(mode).strip().lower() == "api" else "agy"
+        self._stop_all()
+        if target == "api" and not config.load_gemini_api_key():
+            self._voice_mode = "agy"
+            config.save_voice_mode("agy")
+            self.hud.set_voice_mode("agy")
+            msg = (
+                "Cannot switch to API mode: Gemini API key not found. "
+                f"Set GEMINI_API_KEY or create {config.GEMINI_API_KEY_FILE}."
+            )
+            self.hud.add_message("jarvis", msg, meta="mode")
+            self.hud.set_state("IDLE", "Mode: AGY (API key missing)")
+            return
+        self._voice_mode = target
+        config.save_voice_mode(target)
+        self.hud.set_voice_mode(target)
+        label = "API (Gemini Live)" if target == "api" else "AGY (Whisper + CLI + TTS)"
+        self.hud.add_message("jarvis", f"Switched voice mode to {label}, sir.", meta="mode")
+        self.hud.set_state("IDLE", f"Mode: {target.upper()} — say 'Hey Jarvis'")
+
+    def _fallback_to_agy(self, reason: str) -> None:
+        self._stop_live_session()
+        self._voice_mode = "agy"
+        config.save_voice_mode("agy")
+        self.hud.set_voice_mode("agy")
+        self.hud.add_message("jarvis", reason, meta="mode-fallback")
+        self.hud.set_state("IDLE", "Switched back to AGY mode")
+
+    def _run_live_session(self, initial_text: str = "") -> str:
+        self._stop_live_session()
+        self.voice_out.stop()
+        sess = live_voice.GeminiLiveSession(
+            run_task=lambda instr: self.brain.ask(instr, origin="voice").text,
+            on_state=self.hud.set_state,
+            on_level=self.hud.set_level,
+            on_transcript=lambda role, text: self.hud.add_message(role, text, meta="live") if text else None,
+            on_fallback_to_agy=self._fallback_to_agy,
+            on_interrupt=self.brain.cancel_current,
+            mic_lock=self.speech_in._mic_lock if self.speech_in is not None else None,
+            input_device=self.speech_in._device_idx if self.speech_in is not None else None,
+        )
+        with self._live_lock:
+            self._live_session = sess
+        try:
+            self.pause_wake_event.set()
+            return sess.run_blocking(initial_text=initial_text)
+        finally:
+            with self._live_lock:
+                if self._live_session is sess:
+                    self._live_session = None
+            if self.hud.wake_enabled:
+                self.pause_wake_event.clear()
+            if self._voice_mode == "api":
+                self.hud.set_state("IDLE", "Mode: API — say 'Hey Jarvis'")
 
     def _trigger_mic(self) -> None:
         self.voice_out.stop()
@@ -242,6 +312,7 @@ class JarvisApp:
         # Instant interrupt commands
         low_cmd = clean.lower().rstrip("!.?")
         if low_cmd in {"stop", "jarvis stop"}:
+            self._stop_live_session()
             self.voice_out.stop()
             self.brain.cancel_current()
             ui_control.set_kill_switch(True, reason="HUD kill button")
@@ -249,9 +320,24 @@ class JarvisApp:
             self.hud.set_state("IDLE", "UI disarmed by stop command")
             return "Stopped and UI control disarmed."
         if low_cmd in {"quiet", "shut up", "stop speaking", "silence"}:
+            self._stop_live_session()
             self.voice_out.stop()
             self.hud.set_state("IDLE", "Speech silenced")
             return "Silenced."
+
+        # In API (Gemini Live) mode, keep local fast-paths instant and route voice/typed chat through Live
+        if self._voice_mode == "api" and self.enable_voice:
+            local_fast = self.brain.try_local_command(clean, origin=origin)
+            if local_fast is not None:
+                self.hud.add_message("user", clean)
+                self.hud.add_message("jarvis", local_fast.text, meta="local")
+                if speak_reply:
+                    self.hud.set_state("SPEAKING", "Responding aloud...")
+                    self.voice_out.speak(local_fast.text, on_level=self.hud.set_level)
+                    self.hud.set_state("IDLE", "Mode: API — say 'Hey Jarvis'")
+                return local_fast.text
+            self._run_live_session(initial_text=clean)
+            return ""
 
         with self._cmd_lock:
             if origin == "typed":
@@ -397,7 +483,23 @@ class JarvisApp:
                 if self.voice_out.is_speaking or self._is_whisper_loop_or_noise(inline_cmd):
                     continue
                 audio.play_chime("done", blocking=False)
-                self.handle_command(inline_cmd, speak_reply=True, origin="voice")
+                if self._voice_mode == "api":
+                    local_fast = self.brain.try_local_command(inline_cmd, origin="voice")
+                    if local_fast is not None:
+                        self.hud.add_message("user", inline_cmd)
+                        self.hud.add_message("jarvis", local_fast.text, meta="local")
+                        self.voice_out.speak(local_fast.text, on_level=self.hud.set_level)
+                    else:
+                        self._run_live_session(initial_text=inline_cmd)
+                else:
+                    self.handle_command(inline_cmd, speak_reply=True, origin="voice")
+                time.sleep(0.35)
+                continue
+
+            if self._voice_mode == "api":
+                self.voice_out.stop()
+                audio.play_chime("wake", blocking=False)
+                self._run_live_session()
                 time.sleep(0.35)
                 continue
 
@@ -507,6 +609,7 @@ class JarvisApp:
             return
         self._shutdown_done = True
         self.stop_event.set()
+        self._stop_live_session()
         self.voice_out.stop()
         system_actions.register_timer_callback(None)
         system_actions.cancel_timer("all")

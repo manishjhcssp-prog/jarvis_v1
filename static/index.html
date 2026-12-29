@@ -786,6 +786,7 @@
     <div class="controls-group">
       <select id="modelSelect" title="Antigravity Model"></select>
       <select id="voiceSelect" title="Jarvis Voice"></select>
+      <button id="modeToggle" class="wake-btn" title="Switch between AGY (local Whisper + CLI + TTS) and API (Gemini Live)"><span class="wake-pill"></span><span id="modeLbl">Mode: AGY</span></button>
       <button id="wakeToggle" class="wake-btn active"><span class="wake-pill"></span><span id="wakeLbl">Wake: ON</span></button>
       <select id="effectsSelect" title="Animation Effects Quality">
         <option value="high">Effects: High</option>
@@ -874,6 +875,8 @@
     const modelSelect = document.getElementById('modelSelect');
     const voiceSelect = document.getElementById('voiceSelect');
     const wakeToggle = document.getElementById('wakeToggle');
+    const modeToggle = document.getElementById('modeToggle');
+    const modeLbl = document.getElementById('modeLbl');
     const themeSelect = document.getElementById('themeSelect');
     const effectsSelect = document.getElementById('effectsSelect');
     const avatarSelect = document.getElementById('avatarSelect');
@@ -902,6 +905,7 @@
     let streamingEl = null;
     let thinkingEl = null;
     let wakeEnabled = true;
+    let voiceMode = 'agy';
     let uiDisabled = false;
     let userScrolledUp = false;
     let activeToolName = '';
@@ -2018,6 +2022,9 @@
           wakeEnabled = !!msg.wake_enabled;
           document.getElementById('wakeLbl').textContent = `Wake: ${wakeEnabled ? 'ON' : 'OFF'}`;
           wakeToggle.classList.toggle('active', wakeEnabled);
+          voiceMode = (msg.voice_mode === 'api') ? 'api' : 'agy';
+          modeLbl.textContent = `Mode: ${voiceMode.toUpperCase()}`;
+          modeToggle.classList.toggle('active', voiceMode === 'api');
 
           modelSelect.innerHTML = '';
           (msg.models || []).forEach((m) => {
@@ -2089,6 +2096,11 @@
           wakeEnabled = !!msg.wake_enabled;
           document.getElementById('wakeLbl').textContent = `Wake: ${wakeEnabled ? 'ON' : 'OFF'}`;
           wakeToggle.classList.toggle('active', wakeEnabled);
+          if (msg.voice_mode) {
+            voiceMode = (msg.voice_mode === 'api') ? 'api' : 'agy';
+            modeLbl.textContent = `Mode: ${voiceMode.toUpperCase()}`;
+            modeToggle.classList.toggle('active', voiceMode === 'api');
+          }
           if (msg.model) modelSelect.value = msg.model;
           if (msg.voice) voiceSelect.value = msg.voice;
         } else if (msg.type === 'connection_status') {
@@ -2157,6 +2169,7 @@
     modelSelect.onchange = () => sendAction('set_model', { model: modelSelect.value });
     voiceSelect.onchange = () => sendAction('set_voice', { voice: voiceSelect.value });
     wakeToggle.onclick = () => sendAction('toggle_wake', { enabled: !wakeEnabled });
+    modeToggle.onclick = () => sendAction('set_voice_mode', { mode: voiceMode === 'api' ? 'agy' : 'api' });
 
     renderEmptyState();
     const savedAvatar = localStorage.getItem('jarvis_hud_avatar') || 'orb';

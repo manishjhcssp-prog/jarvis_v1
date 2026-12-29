@@ -27,6 +27,7 @@ class HudBridge:
         self.wake_enabled: bool = True
         self.model: str = config.DEFAULT_MODEL
         self.voice: str = config.DEFAULT_VOICE
+        self.voice_mode: str = config.load_voice_mode()
         self.audio_level: float = 0.0
         self.messages: list[dict[str, Any]] = []
         self._msg_seq: int = 0
@@ -46,6 +47,7 @@ class HudBridge:
         self.on_toggle_wake: Optional[Callable[[bool], None]] = None
         self.on_change_model: Optional[Callable[[str], None]] = None
         self.on_change_voice: Optional[Callable[[str], None]] = None
+        self.on_change_voice_mode: Optional[Callable[[str], None]] = None
         self.on_reset_session: Optional[Callable[[], None]] = None
         self.on_check_connection: Optional[Callable[[], dict[str, Any]]] = None
 
@@ -123,11 +125,15 @@ class HudBridge:
 
     def set_model(self, model_id: str) -> None:
         self.model = model_id
-        self._emit({"type": "config", "model": self.model, "voice": self.voice, "wake_enabled": self.wake_enabled})
+        self._emit({"type": "config", "model": self.model, "voice": self.voice, "voice_mode": self.voice_mode, "wake_enabled": self.wake_enabled})
 
     def set_voice(self, voice_id: str) -> None:
         self.voice = voice_id
-        self._emit({"type": "config", "model": self.model, "voice": self.voice, "wake_enabled": self.wake_enabled})
+        self._emit({"type": "config", "model": self.model, "voice": self.voice, "voice_mode": self.voice_mode, "wake_enabled": self.wake_enabled})
+
+    def set_voice_mode(self, mode: str) -> None:
+        self.voice_mode = "api" if str(mode).strip().lower() == "api" else "agy"
+        self._emit({"type": "config", "model": self.model, "voice": self.voice, "voice_mode": self.voice_mode, "wake_enabled": self.wake_enabled})
 
     def snapshot(self) -> dict[str, Any]:
         stats = {}
@@ -143,6 +149,7 @@ class HudBridge:
             "model": self.model,
             "models": [{"id": m[0], "label": m[1]} for m in config.AVAILABLE_MODELS],
             "voice": self.voice,
+            "voice_mode": self.voice_mode,
             "voices": [{"id": v[0], "label": v[1]} for v in config.AVAILABLE_VOICES],
             "messages": self.messages,
             "stats": stats,
@@ -367,7 +374,9 @@ def create_app(bridge: HudBridge) -> FastAPI:
                         enabled = bool(data.get("enabled", True))
                         bridge.wake_enabled = enabled
                         bridge.on_toggle_wake(enabled)
-                        bridge._emit({"type": "config", "model": bridge.model, "voice": bridge.voice, "wake_enabled": bridge.wake_enabled})
+                        bridge._emit({"type": "config", "model": bridge.model, "voice": bridge.voice, "voice_mode": bridge.voice_mode, "wake_enabled": bridge.wake_enabled})
+                    elif action == "set_voice_mode" and data.get("mode") and bridge.on_change_voice_mode:
+                        threading.Thread(target=bridge.on_change_voice_mode, args=(str(data["mode"]),), daemon=True).start()
                     elif action == "set_model" and data.get("model") and bridge.on_change_model:
                         bridge.on_change_model(str(data["model"]))
                     elif action == "set_voice" and data.get("voice") and bridge.on_change_voice:
