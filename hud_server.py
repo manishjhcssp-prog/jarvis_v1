@@ -223,7 +223,6 @@ def create_app(bridge: HudBridge) -> FastAPI:
                             for ln in new_lines[-12:]:
                                 try:
                                     ev = json.loads(ln)
-                                    await bridge._broadcast(json.dumps({"type": "ui_action", **ev}))
                                     ev_status = str(ev.get("status") or "allowed")
                                     mapped_status = "success" if ev_status == "allowed" else "failed" if ev_status in {"blocked", "error"} else ev_status
                                     await bridge._broadcast(

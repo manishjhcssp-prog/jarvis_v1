@@ -49,7 +49,7 @@ def test_single_tool_only_and_idempotency() -> None:
     )
     r1 = sess._execute_tool_once("call_1", "what time is it")
     r2 = sess._execute_tool_once("call_1", "what time is it")
-    assert r1 == "ok:what time is it"
+    assert r1 == "[STATUS: DONE] ok:what time is it"
     assert "duplicate" in r2.lower()
     assert calls["n"] == 1
     sess.stop()

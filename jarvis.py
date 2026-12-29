@@ -271,11 +271,33 @@ class JarvisApp:
                 return "already_active"
             self._live_starting = True
 
+        def _run_live_task(instr: str) -> str:
+            # Always start a fresh UI turn budget so actions aren't blocked by a stale 120s timer
+            ui_control.begin_user_turn()
+            reply = self.brain.ask(instr, origin="voice")
+            return reply.text
+
+        def _on_live_task_event(task_id: str, label: str, status: str, detail: str, duration_ms: Optional[float]) -> None:
+            hud_status = "running" if status == "running" else "success" if status == "done" else "failed"
+            _LOG.info("Live task [%s] %s: %s", status.upper(), label, detail[:160])
+            self.hud._emit(
+                {
+                    "type": "tool_event",
+                    "id": task_id,
+                    "name": "run_jarvis_task",
+                    "args_summary": f"{label} ({status})",
+                    "detail": detail,
+                    "status": hud_status,
+                    "started_at": time.strftime("%H:%M:%S"),
+                    "duration_ms": duration_ms,
+                }
+            )
+
         sess: Optional[live_voice.GeminiLiveSession] = None
         try:
             self.voice_out.stop()
             sess = live_voice.GeminiLiveSession(
-                run_task=lambda instr: self.brain.ask(instr, origin="voice").text,
+                run_task=_run_live_task,
                 on_state=self.hud.set_state,
                 on_level=self.hud.set_level,
                 on_transcript=lambda role, text: self.hud.add_message(role, text, meta="live") if text else None,
@@ -284,6 +306,7 @@ class JarvisApp:
                     _LOG.info("Live status: active=%s muted=%s %s", active, muted, detail),
                     self.hud.set_live_status(active, muted, detail),
                 ),
+                on_task_event=_on_live_task_event,
                 on_fallback_to_agy=self._fallback_to_agy,
                 on_interrupt=self.brain.cancel_current,
                 mic_lock=self.speech_in._mic_lock if self.speech_in is not None else None,

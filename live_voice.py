@@ -56,7 +56,12 @@ _SYSTEM_INSTRUCTION = (
     "For ANY action on the PC, browser, timers, memory, or live system status, "
     "call the single tool `run_jarvis_task` with a clear natural-language instruction. "
     "You may keep chatting naturally while a task runs in the background, "
-    "but NEVER claim a task succeeded or report its outcome before `run_jarvis_task` returns its result."
+    "but NEVER claim a task succeeded, is 'running smoothly', or was 'sent' before "
+    "`run_jarvis_task` returns a result that explicitly proves it. "
+    "When `run_jarvis_task` returns a failure, blocked reason, or error, tell the user "
+    "clearly what failed and why. "
+    "Before calling `run_jarvis_task` to send ANY message, email, or text, ALWAYS ask "
+    "the user to confirm the exact recipient and the exact message text first."
 )
 
 ECHO_TAIL_SECONDS = 0.25
@@ -90,6 +95,7 @@ class GeminiLiveSession:
         on_fallback_to_agy: Callable[[str], None],
         on_caption: Optional[Callable[[str, str, bool], None]] = None,
         on_status_change: Optional[Callable[[bool, bool, str], None]] = None,
+        on_task_event: Optional[Callable[[str, str, str, str, Optional[float]], None]] = None,
         on_interrupt: Optional[Callable[[], None]] = None,
         mic_lock: Optional[threading.Lock] = None,
         input_device: Optional[int] = None,
@@ -105,6 +111,7 @@ class GeminiLiveSession:
         self._on_fallback_to_agy = on_fallback_to_agy
         self._on_caption = on_caption
         self._on_status_change = on_status_change
+        self._on_task_event = on_task_event
         self._on_interrupt = on_interrupt
         self._mic_lock = mic_lock
         self._input_device = input_device
@@ -121,6 +128,9 @@ class GeminiLiveSession:
         self._lock = threading.Lock()
         self._seen_call_ids: set[str] = set()
         self._task_started = False
+        self._task_inflight = False
+        self._inflight_task_id = ""
+        self._inflight_task_label = ""
         self._out_q: queue.Queue[Optional[bytes]] = queue.Queue()
         self._last_activity = time.monotonic()
         self._model_speaking = False
@@ -170,10 +180,29 @@ class GeminiLiveSession:
         self._model_speaking = False
         self._on_level(0.0)
 
+    def _emit_task(self, task_id: str, label: str, status: str, detail: str = "", duration_ms: Optional[float] = None) -> None:
+        if self._on_task_event is not None:
+            try:
+                self._on_task_event(task_id, label, status, detail, duration_ms)
+            except Exception:
+                pass
+
     def stop(self) -> None:
         """Immediately stop audio, flush buffers, and close the Live session."""
         self._stop_event.set()
         self._clear_playback()
+        if self._task_inflight:
+            self._emit_task(
+                self._inflight_task_id or "live_cancelled",
+                self._inflight_task_label or "task",
+                "failed",
+                "Cancelled or may be incomplete (Live session ended or switched to AGY).",
+                None,
+            )
+            self._on_transcript(
+                "jarvis",
+                "The Live session stopped while a task was still running — it was cancelled or may be incomplete. Please verify before retrying.",
+            )
         if self._on_interrupt is not None and self._task_started:
             try:
                 self._on_interrupt()
@@ -183,20 +212,58 @@ class GeminiLiveSession:
     def _execute_tool_once(self, call_id: str, instruction: str) -> str:
         """Run run_jarvis_task at most once per call_id; never auto-replay."""
         if self._stop_event.is_set():
-            return "Cancelled."
+            return "Task cancelled before starting."
         if call_id and call_id in self._seen_call_ids:
             return "Duplicate tool call ignored (already handled)."
+        tid = call_id or f"live_{int(time.time() * 1000)}"
         if call_id:
             self._seen_call_ids.add(call_id)
         self._task_started = True
+        self._task_inflight = True
+        self._inflight_task_id = tid
+        self._inflight_task_label = instruction[:80]
         self._last_activity = time.monotonic()
-        self._on_state("THINKING", "Running task via J.A.R.V.I.S. brain...")
+        self._on_state("THINKING", f"Running: {instruction[:60]}")
+        self._emit_task(tid, instruction[:80], "running", "Executing via J.A.R.V.I.S. brain...", None)
+        t0 = time.perf_counter()
         try:
             result = self._run_task(instruction)
-            return result or "Done."
+            dur_ms = round((time.perf_counter() - t0) * 1000, 1)
+            text = (result or "Done.").strip()
+            low = text.lower()
+            is_fail = (
+                self._stop_event.is_set()
+                or any(
+                    k in low
+                    for k in (
+                        "error",
+                        "failed",
+                        "could not",
+                        "blocked",
+                        "unable",
+                        "timed out",
+                        "disarmed",
+                        "cancelled",
+                        "canceled",
+                        "not allowed",
+                        "may be incomplete",
+                    )
+                )
+            )
+            status = "failed" if is_fail else "done"
+            self._emit_task(tid, instruction[:80], status, text[:500], dur_ms)
+            if self._stop_event.is_set():
+                return f"Task was cancelled or may be incomplete. Last output: {text}"
+            return f"[STATUS: {'FAILED' if is_fail else 'DONE'}] {text}"
         except Exception as exc:
-            return f"Task error: {_redact_secrets(str(exc))[:180]}"
+            dur_ms = round((time.perf_counter() - t0) * 1000, 1)
+            err = f"Task failed: {_redact_secrets(str(exc))[:180]}"
+            self._emit_task(tid, instruction[:80], "failed", err, dur_ms)
+            return f"[STATUS: FAILED] {err}"
         finally:
+            self._task_inflight = False
+            self._inflight_task_id = ""
+            self._inflight_task_label = ""
             self._last_activity = time.monotonic()
             if self._stop_event.is_set():
                 self._on_state("IDLE", "Task interrupted")
@@ -332,12 +399,15 @@ class GeminiLiveSession:
 
             if last_exc is not None:
                 continue
-            if reason == "go_away" and reconnects < MAX_RECONNECTS and not self._stop_event.is_set():
+            if reason == "go_away" and not self._stop_event.is_set():
                 reconnects += 1
+                if reconnects > MAX_RECONNECTS:
+                    return "go_away"
                 if self._on_status_change is not None:
                     self._on_status_change(True, self._muted, "Refreshing Live connection...")
                 await asyncio.sleep(0.5)
                 continue
+            reconnects = 0
             return reason
         return "stopped"
 
@@ -489,63 +559,68 @@ class GeminiLiveSession:
         async def _recv_server() -> str:
             jarvis_buf: list[str] = []
             user_buf: list[str] = []
-            async for message in session.receive():
-                if self._stop_event.is_set():
-                    return "stopped"
-                sru = getattr(message, "session_resumption_update", None)
-                if sru is not None:
-                    nh = getattr(sru, "new_handle", None)
-                    if nh:
-                        self._resume_handle = str(nh)
-                if getattr(message, "go_away", None) is not None:
+            while not self._stop_event.is_set():
+                saw_frame = False
+                async for message in session.receive():
+                    saw_frame = True
+                    if self._stop_event.is_set():
+                        return "stopped"
+                    sru = getattr(message, "session_resumption_update", None)
+                    if sru is not None:
+                        nh = getattr(sru, "new_handle", None)
+                        if nh:
+                            self._resume_handle = str(nh)
+                    if getattr(message, "go_away", None) is not None:
+                        return "go_away"
+
+                    sc = getattr(message, "server_content", None)
+                    if sc is not None:
+                        if getattr(sc, "interrupted", False):
+                            self._clear_playback()
+                            if self._on_interrupt is not None:
+                                self._on_interrupt()
+                            self._on_state("LISTENING", "Interrupted — listening...")
+                        in_tr = getattr(sc, "input_transcription", None)
+                        if in_tr and getattr(in_tr, "text", None):
+                            user_buf.append(in_tr.text)
+                            self._last_activity = time.monotonic()
+                            if self._on_caption:
+                                self._on_caption("user", "".join(user_buf).strip(), False)
+                        out_tr = getattr(sc, "output_transcription", None)
+                        if out_tr and getattr(out_tr, "text", None):
+                            jarvis_buf.append(out_tr.text)
+                            self._last_activity = time.monotonic()
+                            if self._on_caption:
+                                self._on_caption("jarvis", "".join(jarvis_buf).strip(), False)
+                        model_turn = getattr(sc, "model_turn", None)
+                        if model_turn and getattr(model_turn, "parts", None):
+                            for part in model_turn.parts:
+                                inline = getattr(part, "inline_data", None)
+                                if inline and getattr(inline, "data", None):
+                                    self._last_activity = time.monotonic()
+                                    self._out_q.put(inline.data)
+                        if getattr(sc, "turn_complete", False):
+                            if user_buf:
+                                full_u = "".join(user_buf).strip()
+                                self._on_transcript("user", full_u)
+                                if self._on_caption:
+                                    self._on_caption("user", full_u, True)
+                                user_buf.clear()
+                            if jarvis_buf:
+                                full_j = "".join(jarvis_buf).strip()
+                                self._on_transcript("jarvis", full_j)
+                                if self._on_caption:
+                                    self._on_caption("jarvis", full_j, True)
+                                jarvis_buf.clear()
+
+                    tc = getattr(message, "tool_call", None)
+                    if tc and getattr(tc, "function_calls", None):
+                        task = asyncio.create_task(_handle_tool_calls(tc.function_calls))
+                        bg_tool_tasks.add(task)
+                        task.add_done_callback(bg_tool_tasks.discard)
+                if not saw_frame:
                     return "go_away"
-
-                sc = getattr(message, "server_content", None)
-                if sc is not None:
-                    if getattr(sc, "interrupted", False):
-                        self._clear_playback()
-                        if self._on_interrupt is not None:
-                            self._on_interrupt()
-                        self._on_state("LISTENING", "Interrupted — listening...")
-                    in_tr = getattr(sc, "input_transcription", None)
-                    if in_tr and getattr(in_tr, "text", None):
-                        user_buf.append(in_tr.text)
-                        self._last_activity = time.monotonic()
-                        if self._on_caption:
-                            self._on_caption("user", "".join(user_buf).strip(), False)
-                    out_tr = getattr(sc, "output_transcription", None)
-                    if out_tr and getattr(out_tr, "text", None):
-                        jarvis_buf.append(out_tr.text)
-                        self._last_activity = time.monotonic()
-                        if self._on_caption:
-                            self._on_caption("jarvis", "".join(jarvis_buf).strip(), False)
-                    model_turn = getattr(sc, "model_turn", None)
-                    if model_turn and getattr(model_turn, "parts", None):
-                        for part in model_turn.parts:
-                            inline = getattr(part, "inline_data", None)
-                            if inline and getattr(inline, "data", None):
-                                self._last_activity = time.monotonic()
-                                self._out_q.put(inline.data)
-                    if getattr(sc, "turn_complete", False):
-                        if user_buf:
-                            full_u = "".join(user_buf).strip()
-                            self._on_transcript("user", full_u)
-                            if self._on_caption:
-                                self._on_caption("user", full_u, True)
-                            user_buf.clear()
-                        if jarvis_buf:
-                            full_j = "".join(jarvis_buf).strip()
-                            self._on_transcript("jarvis", full_j)
-                            if self._on_caption:
-                                self._on_caption("jarvis", full_j, True)
-                            jarvis_buf.clear()
-
-                tc = getattr(message, "tool_call", None)
-                if tc and getattr(tc, "function_calls", None):
-                    task = asyncio.create_task(_handle_tool_calls(tc.function_calls))
-                    bg_tool_tasks.add(task)
-                    task.add_done_callback(bg_tool_tasks.discard)
-            return "go_away"
+            return "stopped"
 
         async def _idle_watchdog() -> str:
             while not self._stop_event.is_set():
