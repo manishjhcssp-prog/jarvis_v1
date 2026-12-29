@@ -45,64 +45,72 @@ def test_stream_parser_and_malformed_frames() -> None:
 
 
 def test_no_auto_replay_after_tool_started() -> None:
-    b = JarvisBrain()
-    b._persistent_disabled = False
+    orig_sf = config.SESSION_FILE
+    with tempfile.TemporaryDirectory() as td:
+        # Isolate session state so the user's real session.json (e.g., over MAX_SESSION_TOKENS)
+        # never triggers reset_session() before the fake persistent worker runs.
+        config.SESSION_FILE = Path(td) / "session.json"
+        try:
+            b = JarvisBrain()
+            b._persistent_disabled = False
 
-    class _FakeStdin:
-        def __init__(self, out_q: queue.Queue) -> None:
-            self._q = out_q
+            class _FakeStdin:
+                def __init__(self, out_q: queue.Queue) -> None:
+                    self._q = out_q
 
-        def write(self, data: str) -> int:
-            # Emit tool step + EOF only AFTER the prompt is actually written
-            self._q.put(json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "tool_name": "desktop_click"}}) + "\n")
-            self._q.put(None)
-            return len(data)
+                def write(self, data: str) -> int:
+                    # Emit tool step + EOF only AFTER the prompt is actually written
+                    self._q.put(json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "tool_name": "desktop_click"}}) + "\n")
+                    self._q.put(None)
+                    return len(data)
 
-        def flush(self) -> None:
-            pass
+                def flush(self) -> None:
+                    pass
 
-        def close(self) -> None:
-            pass
+                def close(self) -> None:
+                    pass
 
-    class _FakeProc:
-        def __init__(self, out_q: queue.Queue) -> None:
-            self.stdin = _FakeStdin(out_q)
-            self.stdout = io.StringIO("")
-            self.stderr = None
-            self.pid = 999999
+            class _FakeProc:
+                def __init__(self, out_q: queue.Queue) -> None:
+                    self.stdin = _FakeStdin(out_q)
+                    self.stdout = io.StringIO("")
+                    self.stderr = None
+                    self.pid = 999999
 
-        def poll(self):
-            return None
+                def poll(self):
+                    return None
 
-    q: queue.Queue = queue.Queue()
-    b._agy_proc = _FakeProc(q)  # type: ignore[assignment]
-    b._agy_q = q
-    b._agy_proc_model = b.model
-    b._agy_proc_effort = b.effort
+            q: queue.Queue = queue.Queue()
+            b._agy_proc = _FakeProc(q)  # type: ignore[assignment]
+            b._agy_q = q
+            b._agy_proc_model = b.model
+            b._agy_proc_effort = b.effort
 
-    called_oneshot = {"n": 0}
-    orig_popen = __import__("subprocess").Popen
-    orig_kill = b._kill_proc_tree
+            called_oneshot = {"n": 0}
+            orig_popen = __import__("subprocess").Popen
+            orig_kill = b._kill_proc_tree
 
-    def _fail_if_replayed(cmd, *args, **kwargs):
-        if isinstance(cmd, (list, tuple)) and cmd and str(cmd[0]) == str(config.AGY_BIN):
-            called_oneshot["n"] += 1
-            raise AssertionError("Prompt must NOT be auto-replayed after a tool call started!")
-        return orig_popen(cmd, *args, **kwargs)
+            def _fail_if_replayed(cmd, *args, **kwargs):
+                if isinstance(cmd, (list, tuple)) and cmd and str(cmd[0]) == str(config.AGY_BIN):
+                    called_oneshot["n"] += 1
+                    raise AssertionError("Prompt must NOT be auto-replayed after a tool call started!")
+                return orig_popen(cmd, *args, **kwargs)
 
-    import brain as brain_mod
-    brain_mod.subprocess.Popen = _fail_if_replayed  # type: ignore[assignment]
-    b._kill_proc_tree = lambda _proc: None  # type: ignore[method-assign]
-    try:
-        reply = b.ask("Click something", allow_local_fastpath=False)
-    finally:
-        brain_mod.subprocess.Popen = orig_popen  # type: ignore[assignment]
-        b._kill_proc_tree = orig_kill  # type: ignore[method-assign]
+            import brain as brain_mod
+            brain_mod.subprocess.Popen = _fail_if_replayed  # type: ignore[assignment]
+            b._kill_proc_tree = lambda _proc: None  # type: ignore[method-assign]
+            try:
+                reply = b.ask("Click something", allow_local_fastpath=False)
+            finally:
+                brain_mod.subprocess.Popen = orig_popen  # type: ignore[assignment]
+                b._kill_proc_tree = orig_kill  # type: ignore[method-assign]
 
-    assert called_oneshot["n"] == 0
-    assert reply.source == "error" and reply.retryable is False
-    assert "may be incomplete" in reply.text.lower()
-    print("NO_AUTO_REPLAY_AFTER_TOOL: PASS ->", reply.text)
+            assert called_oneshot["n"] == 0
+            assert reply.source == "error" and reply.retryable is False
+            assert "may be incomplete" in reply.text.lower()
+            print("NO_AUTO_REPLAY_AFTER_TOOL: PASS ->", reply.text)
+        finally:
+            config.SESSION_FILE = orig_sf
 
 
 def test_cancel_race_at_turn_start() -> None:

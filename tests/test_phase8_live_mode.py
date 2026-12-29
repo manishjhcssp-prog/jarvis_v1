@@ -176,7 +176,8 @@ def test_live_ux_controls_echo_and_config() -> None:
     assert sess.is_muted is True and statuses[-1][1] is True
     sess.set_muted(False)
     assert sess.is_muted is False and statuses[-1][1] is False
-    # Echo guard active while speaking and during tail cooldown
+    # Echo guard in speakers mode (default): active while speaking and during tail cooldown
+    assert sess.audio_output == "speakers"
     sess._model_speaking = True
     assert sess._in_echo_guard() is True
     sess._model_speaking = False
@@ -184,6 +185,21 @@ def test_live_ux_controls_echo_and_config() -> None:
     assert sess._in_echo_guard() is True
     sess._last_playback_end = time.monotonic() - 1.0
     assert sess._in_echo_guard() is False
+
+    # In headphones mode: mic stays OPEN while JARVIS speaks (native voice interruption)
+    sess.set_audio_output("headphones")
+    assert sess.audio_output == "headphones"
+    sess._model_speaking = True
+    assert sess._in_echo_guard() is False
+    sess._model_speaking = False
+
+    # Audio output persistence
+    with tempfile.TemporaryDirectory() as td:
+        config.VOICE_MODE_FILE = Path(td) / "voice_mode.json"
+        assert config.load_live_audio_output() == "speakers"
+        config.save_live_audio_output("headphones")
+        assert config.load_live_audio_output() == "headphones"
+    config.VOICE_MODE_FILE = orig
 
     # Verify SDK config builder works cleanly with installed google-genai
     from google.genai import types

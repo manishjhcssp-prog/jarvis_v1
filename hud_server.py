@@ -29,6 +29,7 @@ class HudBridge:
         self.voice: str = config.DEFAULT_VOICE
         self.voice_mode: str = config.load_voice_mode()
         self.live_voice: str = config.load_live_voice()
+        self.live_audio_output: str = config.load_live_audio_output()
         self.live_active: bool = False
         self.live_muted: bool = False
         self.live_detail: str = ""
@@ -55,6 +56,7 @@ class HudBridge:
         self.on_end_live: Optional[Callable[[], None]] = None
         self.on_toggle_live_mute: Optional[Callable[[bool], None]] = None
         self.on_change_live_voice: Optional[Callable[[str], None]] = None
+        self.on_change_live_audio_output: Optional[Callable[[str], None]] = None
         self.on_reset_session: Optional[Callable[[], None]] = None
         self.on_check_connection: Optional[Callable[[], dict[str, Any]]] = None
 
@@ -144,7 +146,11 @@ class HudBridge:
 
     def set_live_voice(self, voice_name: str) -> None:
         self.live_voice = voice_name
-        self._emit({"type": "config", "model": self.model, "voice": self.voice, "voice_mode": self.voice_mode, "live_voice": self.live_voice, "wake_enabled": self.wake_enabled})
+        self._emit({"type": "config", "model": self.model, "voice": self.voice, "voice_mode": self.voice_mode, "live_voice": self.live_voice, "live_audio_output": self.live_audio_output, "wake_enabled": self.wake_enabled})
+
+    def set_live_audio_output(self, mode: str) -> None:
+        self.live_audio_output = "headphones" if str(mode).strip().lower() == "headphones" else "speakers"
+        self._emit({"type": "config", "model": self.model, "voice": self.voice, "voice_mode": self.voice_mode, "live_voice": self.live_voice, "live_audio_output": self.live_audio_output, "wake_enabled": self.wake_enabled})
 
     def set_live_status(self, active: bool, muted: bool, detail: str = "") -> None:
         self.live_active = bool(active)
@@ -171,6 +177,7 @@ class HudBridge:
             "voice": self.voice,
             "voice_mode": self.voice_mode,
             "live_voice": self.live_voice,
+            "live_audio_output": self.live_audio_output,
             "live_voices": [{"id": v[0], "label": v[1]} for v in config.AVAILABLE_LIVE_VOICES],
             "live_active": self.live_active,
             "live_muted": self.live_muted,
@@ -408,6 +415,8 @@ def create_app(bridge: HudBridge) -> FastAPI:
                         bridge.on_toggle_live_mute(bool(data.get("muted", False)))
                     elif action == "set_live_voice" and data.get("voice") and bridge.on_change_live_voice:
                         threading.Thread(target=bridge.on_change_live_voice, args=(str(data["voice"]),), daemon=True).start()
+                    elif action == "set_live_audio_output" and data.get("mode") and bridge.on_change_live_audio_output:
+                        bridge.on_change_live_audio_output(str(data["mode"]))
                     elif action == "set_model" and data.get("model") and bridge.on_change_model:
                         bridge.on_change_model(str(data["model"]))
                     elif action == "set_voice" and data.get("voice") and bridge.on_change_voice:

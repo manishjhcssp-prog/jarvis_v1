@@ -92,6 +92,7 @@ class GeminiLiveSession:
         input_device: Optional[int] = None,
         input_sample_rate: int = 16000,
         voice_name: Optional[str] = None,
+        audio_output: Optional[str] = None,
     ) -> None:
         self._run_task = run_task
         self._on_state = on_state
@@ -105,7 +106,7 @@ class GeminiLiveSession:
         self._input_device = input_device
         self._input_sample_rate = input_sample_rate
         self._voice_name = voice_name or config.load_live_voice()
-
+        self._audio_output = (audio_output or config.load_live_audio_output()).lower()
         self._stop_event = threading.Event()
         self._muted = False
         self._active = False
@@ -135,7 +136,19 @@ class GeminiLiveSession:
             detail = "Muted" if self._muted else "Listening..."
             self._on_status_change(self._active, self._muted, detail)
 
+    @property
+    def audio_output(self) -> str:
+        return self._audio_output
+
+    def set_audio_output(self, mode: str) -> None:
+        self._audio_output = "headphones" if str(mode).strip().lower() == "headphones" else "speakers"
+
     def _in_echo_guard(self) -> bool:
+        # In headphones mode, keep mic OPEN while JARVIS speaks for native server-side barge-in.
+        # In speakers mode, suppress mic during playback (+250ms tail) because Python sounddevice
+        # has no real Acoustic Echo Cancellation (AEC).
+        if self._audio_output == "headphones":
+            return False
         return self._model_speaking or (time.monotonic() - self._last_playback_end) < ECHO_TAIL_SECONDS
 
     def _clear_playback(self) -> None:

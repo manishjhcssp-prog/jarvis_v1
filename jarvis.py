@@ -176,6 +176,7 @@ class JarvisApp:
         self.hud.on_end_live = self._end_live_session
         self.hud.on_toggle_live_mute = self._set_live_muted
         self.hud.on_change_live_voice = self._set_live_voice
+        self.hud.on_change_live_audio_output = self._set_live_audio_output
         self.hud.on_reset_session = self._reset_session
         self.hud.on_check_connection = self.brain.check_cli_connection
 
@@ -252,6 +253,15 @@ class JarvisApp:
         self.hud.add_message("jarvis", reason, meta="mode-fallback")
         self.hud.set_state("IDLE", "Switched back to AGY mode")
 
+    def _set_live_audio_output(self, mode: str) -> None:
+        clean = "headphones" if str(mode).strip().lower() == "headphones" else "speakers"
+        config.save_live_audio_output(clean)
+        self.hud.set_live_audio_output(clean)
+        with self._live_lock:
+            sess = self._live_session
+        if sess is not None:
+            sess.set_audio_output(clean)
+
     def _run_live_session(self, initial_text: str = "") -> str:
         self._stop_live_session()
         self.voice_out.stop()
@@ -267,6 +277,7 @@ class JarvisApp:
             mic_lock=self.speech_in._mic_lock if self.speech_in is not None else None,
             input_device=self.speech_in._device_idx if self.speech_in is not None else None,
             voice_name=config.load_live_voice(),
+            audio_output=config.load_live_audio_output(),
         )
         with self._live_lock:
             self._live_session = sess

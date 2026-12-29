@@ -198,6 +198,18 @@ def save_live_voice(voice_name: str) -> None:
     clean = voice_name if voice_name in valid else DEFAULT_LIVE_VOICE
     _save_voice_prefs({"live_voice": clean})
 
+
+def load_live_audio_output() -> str:
+    """Load Live audio output mode: 'headphones' (full-duplex) or 'speakers' (echo-guarded)."""
+    v = str(_load_voice_prefs().get("live_audio_output", "")).strip().lower()
+    return v if v in ("headphones", "speakers") else "speakers"
+
+
+def save_live_audio_output(mode: str) -> None:
+    """Persist Live audio output mode atomically."""
+    clean = "headphones" if str(mode).strip().lower() == "headphones" else "speakers"
+    _save_voice_prefs({"live_audio_output": clean})
+
 # Universal UI Control (App Discovery + Windows UIA + Kill Switch)
 UI_CONTROL_ENABLED = os.environ.get("JARVIS_UI_CONTROL", "1").strip().lower() not in {"0", "false", "no", "off"}
 UI_MAX_ACTIONS_PER_TURN = int(os.environ.get("JARVIS_UI_MAX_ACTIONS", "25"))
