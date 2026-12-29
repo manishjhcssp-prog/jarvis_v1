@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 import json
+import os
 from pathlib import Path
 import queue
 import re
@@ -26,6 +27,15 @@ _POWER_VERB_RE = re.compile(
     r"(?:\b(?:shut\s*down|shutdown|power\s*(?:off|down)|turn\s*off|switch\s*off|reboot|restart|hibernate|sleep)\b|\bshut\b.*\bdown\b|\b(?:turn|switch|power)\b.*\b(?:off|down)\b)"
 )
 _POWER_OBJ_RE = re.compile(r"\b(pc|computer|laptop|machine|system|windows)\b")
+_SECRET_RE = re.compile(
+    r"(?:AIza[0-9A-Za-z_\-]{20,}|sk-[0-9A-Za-z_\-]{16,}|Bearer\s+[0-9A-Za-z._\-]{16,}|(?:api[_\-]?key|token|secret)\s*[:=]\s*['\"]?[^\s'\"]{8,})",
+    re.IGNORECASE,
+)
+
+
+def _redact_secrets(text: str) -> str:
+    """Scrub likely API keys or bearer tokens from surfaced error strings."""
+    return _SECRET_RE.sub("[REDACTED]", text or "")
 
 
 def _parse_duration_seconds(expr: str) -> int:
@@ -85,36 +95,39 @@ class JarvisBrain:
             return
         try:
             data = json.loads(config.SESSION_FILE.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                return
             self.conversation_id = data.get("conversation_id")
             self.turn_count = int(data.get("turn_count") or 0)
             self.last_tokens = int(data.get("last_tokens") or 0)
             self.baseline_tokens = int(data.get("baseline_tokens") or 0)
             if data.get("model"):
-                self.model = data["model"]
+                self.model = str(data["model"])
             if data.get("effort"):
-                self.effort = data["effort"]
+                self.effort = str(data["effort"])
             if data.get("voice"):
-                self.voice = data["voice"]
+                self.voice = str(data["voice"])
         except Exception:
             pass
 
     def _save_session(self) -> None:
         try:
-            config.SESSION_FILE.write_text(
-                json.dumps(
-                    {
-                        "conversation_id": self.conversation_id,
-                        "turn_count": self.turn_count,
-                        "last_tokens": self.last_tokens,
-                        "baseline_tokens": self.baseline_tokens,
-                        "model": self.model,
-                        "effort": self.effort,
-                        "voice": self.voice,
-                    },
-                    indent=2,
-                ),
-                encoding="utf-8",
+            config.SESSION_FILE.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = config.SESSION_FILE.with_suffix(config.SESSION_FILE.suffix + ".tmp")
+            payload = json.dumps(
+                {
+                    "conversation_id": self.conversation_id,
+                    "turn_count": self.turn_count,
+                    "last_tokens": self.last_tokens,
+                    "baseline_tokens": self.baseline_tokens,
+                    "model": self.model,
+                    "effort": self.effort,
+                    "voice": self.voice,
+                },
+                indent=2,
             )
+            tmp_path.write_text(payload, encoding="utf-8")
+            os.replace(tmp_path, config.SESSION_FILE)
         except Exception:
             pass
 
@@ -177,11 +190,23 @@ class JarvisBrain:
     def cancel_current(self) -> None:
         """Cancel any in-flight agy.exe turn and terminate the worker tree without waiting on _agy_lock."""
         self._cancel.set()
-        proc = self._agy_proc
-        self._agy_proc = None
+        proc, self._agy_proc = self._agy_proc, None
         self._agy_q = None
         if proc is not None:
             self._kill_proc_tree(proc)
+
+    def get_status(self) -> dict[str, object]:
+        """Return lightweight brain status without spawning subprocesses or making network calls."""
+        return {
+            "model": self.model,
+            "effort": self.effort,
+            "voice": self.voice,
+            "conversation_id": bool(self.conversation_id),
+            "turn_count": self.turn_count,
+            "last_tokens": self.last_tokens,
+            "persistent_alive": self._agy_proc is not None and self._agy_proc.poll() is None,
+            "persistent_disabled": self._persistent_disabled,
+        }
 
     def check_cli_connection(self) -> dict[str, object]:
         """Verify agy.exe CLI availability and persistent worker status with zero tokens."""
@@ -214,7 +239,7 @@ class JarvisBrain:
         except FileNotFoundError:
             return {"ok": False, "detail": f"agy.exe not found at {config.AGY_BIN}"}
         except Exception as exc:
-            return {"ok": False, "detail": f"CLI check failed: {exc}"}
+            return {"ok": False, "detail": f"CLI check failed: {_redact_secrets(str(exc))[:160]}"}
 
     def close_persistent_agy(self) -> None:
         """Terminate the persistent agy.exe subprocess tree if running."""
@@ -698,6 +723,7 @@ class JarvisBrain:
         low = (raw_error or "").lower()
         if "timed out" in low or "timeout" in low:
             detail = re.sub(r"^timed\s*out\s*[:\-]?\s*", "", (raw_error or "").strip(), flags=re.IGNORECASE).strip()
+            detail = _redact_secrets(detail)
             suffix = f" ({detail[:180]})" if detail else ""
             return (
                 f"Antigravity CLI timed out{suffix}, sir. "
@@ -800,6 +826,7 @@ class JarvisBrain:
         tokens = 0
         error_msg: Optional[str] = None
         saw_result = False
+        self._last_agy_detail = ""
 
         if line_q is not None or timeout_seconds is not None:
             q: queue.Queue[Optional[str]]
@@ -848,26 +875,30 @@ class JarvisBrain:
             try:
                 frame = json.loads(line)
             except json.JSONDecodeError:
-                self._last_agy_detail = line[:200]
+                self._last_agy_detail = _redact_secrets(line[:200])
+                continue
+            if not isinstance(frame, dict):
                 continue
 
             event = frame.get("event")
             if event == "init":
-                conv_id = frame.get("conversation_id") or frame.get("init", {}).get("conversation_id") or conv_id
+                init_obj = frame.get("init") if isinstance(frame.get("init"), dict) else {}
+                conv_id = frame.get("conversation_id") or init_obj.get("conversation_id") or conv_id
             elif event == "step_update":
-                step = frame.get("step_update") or {}
+                step = frame.get("step_update") if isinstance(frame.get("step_update"), dict) else {}
                 if step.get("conversation_id"):
                     conv_id = step["conversation_id"]
+                tool_info = step.get("tool_info") if isinstance(step.get("tool_info"), dict) else {}
                 tool_name = step.get("tool_name") or step.get("name")
-                step_err = step.get("error") or (step.get("tool_info") or {}).get("error")
+                step_err = step.get("error") or tool_info.get("error")
                 if step_err:
-                    self._last_agy_detail = f"{tool_name or 'tool'}: {str(step_err)[:180]}"
+                    self._last_agy_detail = _redact_secrets(f"{tool_name or 'tool'}: {str(step_err)[:180]}")
                 elif tool_name:
                     self._last_agy_detail = f"waiting on tool {tool_name}"
                 if step.get("step_type") == "tool" and on_status:
                     tool_name = tool_name or "tool"
                     if step_err:
-                        on_status(f"Blocked {tool_name}: {str(step_err)[:80]}")
+                        on_status(f"Blocked {tool_name}: {_redact_secrets(str(step_err)[:80])}")
                     else:
                         on_status(f"Running {tool_name}")
                 delta = step.get("text_delta")
@@ -877,11 +908,17 @@ class JarvisBrain:
                         on_token(delta)
             elif event == "result":
                 saw_result = True
-                res = frame.get("result") or frame
+                res = frame.get("result") if isinstance(frame.get("result"), dict) else frame
                 conv_id = res.get("conversation_id") or conv_id
-                duration = float(res.get("duration_seconds") or 0.0)
-                usage = res.get("usage") or {}
-                tokens = int(usage.get("total_tokens") or 0)
+                try:
+                    duration = float(res.get("duration_seconds") or 0.0)
+                except (TypeError, ValueError):
+                    duration = 0.0
+                usage = res.get("usage") if isinstance(res.get("usage"), dict) else {}
+                try:
+                    tokens = int(usage.get("total_tokens") or 0)
+                except (TypeError, ValueError):
+                    tokens = 0
                 if res.get("error"):
                     error_msg = str(res["error"])
                 elif res.get("status") and str(res["status"]).upper() != "SUCCESS":
@@ -1105,19 +1142,16 @@ class JarvisBrain:
                 timeout_seconds=float(config.AGY_TIMEOUT_SECONDS),
             )
         except InterruptedError:
-            try:
-                proc.kill()
-            except Exception:
-                pass
+            self._kill_proc_tree(proc)
             return BrainReply(text="Task cancelled, sir.", source="local", retryable=False)
         except TimeoutError as exc:
-            try:
-                proc.kill()
-            except Exception:
-                pass
+            self._kill_proc_tree(proc)
             return BrainReply(text=self._format_cool_error(f"timed out: {exc}"), source="error")
 
-        proc.wait()
+        try:
+            proc.wait(timeout=3.0)
+        except Exception:
+            self._kill_proc_tree(proc)
 
         if conv_id and not error_msg:
             self._record_session_turn(conv_id, tokens)
