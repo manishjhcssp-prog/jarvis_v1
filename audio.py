@@ -158,7 +158,12 @@ def _configure_cuda_dll_paths() -> None:
         import site
 
         dll_dirs: list[str] = []
-        for sp in site.getsitepackages():
+        roots = [str(config.BUNDLE_DIR)] if config.IS_FROZEN else []
+        try:
+            roots.extend(site.getsitepackages())
+        except Exception:
+            pass
+        for sp in roots:
             torch_lib = os.path.join(sp, "torch", "lib")
             if os.path.isdir(torch_lib):
                 dll_dirs.append(torch_lib)
@@ -226,6 +231,8 @@ class VoiceOutput:
 
     def _load_piper(self) -> None:
         if not config.PIPER_VOICE_PATH.exists():
+            if config.IS_FROZEN:
+                return
             try:
                 subprocess.run(
                     [

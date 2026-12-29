@@ -3,16 +3,58 @@
 import os
 from pathlib import Path
 import shutil
+import sys
 
-BASE_DIR = Path(__file__).resolve().parent
+IS_FROZEN = bool(getattr(sys, "frozen", False))
+APP_DIR = Path(sys.executable).resolve().parent if IS_FROZEN else Path(__file__).resolve().parent
+BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) if IS_FROZEN else APP_DIR
+
+if IS_FROZEN:
+    _local_app_data = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+    BASE_DIR = _local_app_data / "JARVIS"
+else:
+    BASE_DIR = APP_DIR
+
 DATA_DIR = BASE_DIR / "data"
-MODELS_DIR = BASE_DIR / "models"
+LOGS_DIR = BASE_DIR / "logs"
+LOG_FILE = LOGS_DIR / "jarvis.log"
+MODELS_DIR = (BUNDLE_DIR / "models") if IS_FROZEN else (BASE_DIR / "models")
 CAPTURES_DIR = BASE_DIR / "captures"
-STATIC_DIR = BASE_DIR / "static"
+STATIC_DIR = (BUNDLE_DIR / "static") if IS_FROZEN else (BASE_DIR / "static")
 
 DATA_DIR.mkdir(parents=True, exist_ok=True)
-MODELS_DIR.mkdir(parents=True, exist_ok=True)
+LOGS_DIR.mkdir(parents=True, exist_ok=True)
 CAPTURES_DIR.mkdir(parents=True, exist_ok=True)
+if not IS_FROZEN:
+    MODELS_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def migrate_legacy_data(source_dir: Path | None = None) -> list[str]:
+    """Non-destructively copy existing data/ files into DATA_DIR without overwriting."""
+    copied: list[str] = []
+    if not IS_FROZEN and source_dir is None:
+        return copied
+    src = source_dir if source_dir is not None else (APP_DIR / "data")
+    if not src.is_dir():
+        return copied
+    try:
+        if src.resolve() == DATA_DIR.resolve():
+            return copied
+    except Exception:
+        return copied
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    for item in src.iterdir():
+        if not item.is_file():
+            continue
+        dest = DATA_DIR / item.name
+        if dest.exists():
+            continue
+        try:
+            shutil.copy2(item, dest)
+            copied.append(item.name)
+        except Exception:
+            pass
+    return copied
 
 # Antigravity CLI brain
 _DEFAULT_AGY = Path.home() / "AppData" / "Local" / "agy" / "bin" / "agy.exe"

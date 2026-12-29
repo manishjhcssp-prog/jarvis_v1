@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
+import logging
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 import shutil
 import sys
@@ -21,7 +24,77 @@ from hud_server import HudBridge, start_hud_thread
 import system_actions
 import ui_control
 
-console = Console()
+_MUTEX_HANDLE = None
+_LOG = logging.getLogger("jarvis")
+
+
+class _LogStream:
+    """File-like wrapper redirecting stdout/stderr into rotating log when console is absent."""
+
+    def __init__(self, logger: logging.Logger, level: int) -> None:
+        self._logger = logger
+        self._level = level
+        self._buf = ""
+
+    def write(self, data: str) -> int:
+        if not data:
+            return 0
+        self._buf += str(data)
+        while "\n" in self._buf:
+            line, self._buf = self._buf.split("\n", 1)
+            s = line.strip()
+            if s:
+                self._logger.log(self._level, s)
+        return len(data)
+
+    def flush(self) -> None:
+        s = self._buf.strip()
+        if s:
+            self._logger.log(self._level, s)
+            self._buf = ""
+
+    def isatty(self) -> bool:
+        return False
+
+
+def _configure_logging() -> None:
+    config.LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    if not _LOG.handlers:
+        handler = RotatingFileHandler(
+            config.LOG_FILE,
+            maxBytes=2 * 1024 * 1024,
+            backupCount=3,
+            encoding="utf-8",
+        )
+        handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+        _LOG.addHandler(handler)
+        _LOG.setLevel(logging.INFO)
+    if sys.stdout is None:
+        sys.stdout = _LogStream(_LOG, logging.INFO)  # type: ignore[assignment]
+    if sys.stderr is None:
+        sys.stderr = _LogStream(_LOG, logging.ERROR)  # type: ignore[assignment]
+
+
+def _acquire_single_instance_mutex() -> bool:
+    global _MUTEX_HANDLE
+    if sys.platform != "win32":
+        return True
+    try:
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.CreateMutexW(None, False, "Local\\JARVIS_SingleInstance")
+        if not handle:
+            return True
+        if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+            kernel32.CloseHandle(handle)
+            return False
+        _MUTEX_HANDLE = handle
+        return True
+    except Exception:
+        return True
+
+
+_configure_logging()
+console = Console(force_terminal=False) if config.IS_FROZEN else Console()
 
 
 class JarvisApp:
@@ -359,6 +432,10 @@ class JarvisApp:
             time.sleep(0.35)
 
     def _console_loop(self) -> None:
+        if sys.stdin is None:
+            _LOG.info("Windowed mode active (no stdin); waiting for stop signal.")
+            self.stop_event.wait()
+            return
         console.print(
             "[dim]Terminal commands: type any prompt, press [bold]Enter[/bold] for mic, "
             "'reset' for new chat, 'stop' to silence, 'quit' to exit.[/dim]"
@@ -451,19 +528,27 @@ class JarvisApp:
 
 
 def _ensure_mcp_config() -> None:
-    """Ensure local .agents/mcp_config.json points to this machine's Python & Browsentic."""
+    """Ensure .agents/mcp_config.json points to this machine's jarvis_pc & Browsentic."""
     cfg_path = config.BASE_DIR / ".agents" / "mcp_config.json"
-    if cfg_path.exists():
-        return
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
     node_bin = shutil.which("node") or "node"
     browsentic_cli = Path.home() / ".browsentic" / "cli" / "dist" / "cli.js"
-    servers: dict[str, dict[str, object]] = {
-        "jarvis_pc": {
+
+    if config.IS_FROZEN:
+        mcp_exe = config.APP_DIR / "jarvis-mcp.exe"
+        jarvis_pc_entry: dict[str, object] = {
+            "command": str(mcp_exe),
+            "args": [],
+        }
+    else:
+        if cfg_path.exists():
+            return
+        jarvis_pc_entry = {
             "command": sys.executable,
             "args": [str(config.BASE_DIR / "jarvis_mcp.py")],
         }
-    }
+
+    servers: dict[str, dict[str, object]] = {"jarvis_pc": jarvis_pc_entry}
     if browsentic_cli.exists():
         servers["browsentic"] = {
             "command": node_bin,
@@ -473,6 +558,11 @@ def _ensure_mcp_config() -> None:
 
 
 def main() -> None:
+    _configure_logging()
+    config.migrate_legacy_data()
+    if not _acquire_single_instance_mutex():
+        _LOG.info("Another JARVIS instance is already running; exiting.")
+        sys.exit(0)
     _ensure_mcp_config()
     parser = argparse.ArgumentParser(description="Local J.A.R.V.I.S. powered by Antigravity CLI & Browsentic")
     parser.add_argument("--no-voice", action="store_true", help="Disable microphone wake-word and TTS voice output")
@@ -499,7 +589,8 @@ def main() -> None:
             app.shutdown()
         sys.exit(0)
 
-    app.run(open_hud=args.open_hud)
+    open_hud = args.open_hud or (config.IS_FROZEN and not args.no_hud)
+    app.run(open_hud=open_hud)
 
 
 if __name__ == "__main__":

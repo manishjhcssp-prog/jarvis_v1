@@ -7,6 +7,7 @@ from datetime import datetime
 import ipaddress
 import json
 import os
+from pathlib import Path
 import re
 import shutil
 import subprocess
@@ -317,11 +318,20 @@ def open_application(name_or_path: str) -> dict[str, Any]:
 
         resolved = target if os.path.exists(target) else shutil.which(target)
         if resolved:
+            res_path = Path(resolved)
+            flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+            if res_path.suffix.lower() in (".cmd", ".bat"):
+                # Avoid flashing a console window for batch shims like VS Code's code.CMD
+                gui_candidate = res_path.parent.parent / "Code.exe"
+                if key in {"vscode", "vs code", "code"} and gui_candidate.is_file():
+                    resolved = str(gui_candidate)
+                elif sys.platform == "win32":
+                    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             subprocess.Popen(
                 [resolved, *args],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
+                creationflags=flags,
             )
             return {"ok": True, "launched": resolved}
 
