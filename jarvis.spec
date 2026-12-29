@@ -22,6 +22,9 @@ datas = [
 ]
 binaries = []
 hiddenimports = [
+    "live_voice",
+    "google.genai",
+    "google.genai.types",
     "adapters",
     "adapters.games",
     "adapters.spotify",
@@ -55,6 +58,7 @@ for pkg in (
     "en_core_web_sm",
     "num2words",
     "curated_transformers",
+    "google.genai",
 ):
     try:
         d, b, h = collect_all(pkg)
