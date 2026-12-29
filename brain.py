@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
 import json
@@ -83,8 +84,11 @@ class JarvisBrain:
         self._pending_power_at: float = 0.0
         self._agy_proc: Optional[subprocess.Popen[str]] = None
         self._agy_q: Optional[queue.Queue[Optional[str]]] = None
+        self._agy_stderr_tail: deque[str] = deque(maxlen=20)
         self._agy_lock = threading.RLock()
-        self._cancel = threading.Event()
+        self._cancel_lock = threading.Lock()
+        self._cancel_seq: int = 0
+        self._last_turn_saw_tool: bool = False
         self._agy_proc_model: str = ""
         self._agy_proc_effort: str = ""
         self._persistent_disabled: bool = False
@@ -187,11 +191,20 @@ class JarvisBrain:
             except Exception:
                 pass
 
+    def _snapshot_cancel_epoch(self) -> int:
+        with self._cancel_lock:
+            return self._cancel_seq
+
+    def _is_cancelled(self, epoch: int) -> bool:
+        with self._cancel_lock:
+            return self._cancel_seq != epoch
+
     def cancel_current(self) -> None:
-        """Cancel any in-flight agy.exe turn and terminate the worker tree without waiting on _agy_lock."""
-        self._cancel.set()
-        proc, self._agy_proc = self._agy_proc, None
-        self._agy_q = None
+        """Cancel any in-flight agy.exe turn using a monotonic epoch without waiting on _agy_lock."""
+        with self._cancel_lock:
+            self._cancel_seq += 1
+            proc, self._agy_proc = self._agy_proc, None
+            self._agy_q = None
         if proc is not None:
             self._kill_proc_tree(proc)
 
@@ -710,17 +723,25 @@ class JarvisBrain:
             self.reset_session()
 
         t0 = time.perf_counter()
-        reply = self._run_agy(prompt, use_session=True, on_status=on_status, on_token=on_token)
-        # Retry fresh ONLY if failure was a stale/missing conversation (never double-wait on timeouts/offline)
-        if reply.source == "error" and reply.retryable and self.conversation_id:
+        turn_epoch = self._snapshot_cancel_epoch()
+        reply = self._run_agy(prompt, use_session=True, on_status=on_status, on_token=on_token, cancel_epoch=turn_epoch)
+        # Retry fresh ONLY if failure was a stale/missing conversation AND no tool call started
+        if reply.source == "error" and reply.retryable and self.conversation_id and not self._last_turn_saw_tool:
             self.reset_session()
-            reply = self._run_agy(prompt, use_session=False, on_status=on_status, on_token=on_token)
+            retry_epoch = self._snapshot_cancel_epoch()
+            reply = self._run_agy(prompt, use_session=False, on_status=on_status, on_token=on_token, cancel_epoch=retry_epoch)
         reply.duration_seconds = time.perf_counter() - t0
         return reply
 
-    def _format_cool_error(self, raw_error: str) -> str:
+    def _stderr_hint(self) -> str:
+        if not self._agy_stderr_tail:
+            return ""
+        return _redact_secrets(" ".join(list(self._agy_stderr_tail)[-6:]))
+
+    def _format_cool_error(self, raw_error: str, stderr_hint: str = "") -> str:
         """Translate raw CLI/network errors into crisp, in-character J.A.R.V.I.S. responses."""
         low = (raw_error or "").lower()
+        combined_low = f"{raw_error or ''} {stderr_hint or ''}".lower()
         if "timed out" in low or "timeout" in low:
             detail = re.sub(r"^timed\s*out\s*[:\-]?\s*", "", (raw_error or "").strip(), flags=re.IGNORECASE).strip()
             detail = _redact_secrets(detail)
@@ -730,7 +751,7 @@ class JarvisBrain:
                 "Local PC controls, timers, and memory remain active."
             )
         if any(
-            k in low
+            k in combined_low
             for k in (
                 "no such host",
                 "name or service not known",
@@ -742,6 +763,9 @@ class JarvisBrain:
                 "no internet",
                 "offline",
                 "dial tcp",
+                "proxyconnect",
+                "actively refused",
+                "fetchavailablemodels failed",
                 "tls handshake",
                 "unavailable",
                 "econnrefused",
@@ -818,6 +842,7 @@ class JarvisBrain:
         stop_on_result: bool,
         timeout_seconds: Optional[float] = None,
         line_q: Optional[queue.Queue[Optional[str]]] = None,
+        cancel_epoch: Optional[int] = None,
     ) -> tuple[Optional[str], list[str], Optional[str], float, int, Optional[str], bool]:
         response_chunks: list[str] = []
         final_response: Optional[str] = None
@@ -827,6 +852,8 @@ class JarvisBrain:
         error_msg: Optional[str] = None
         saw_result = False
         self._last_agy_detail = ""
+        self._last_turn_saw_tool = False
+        eff_epoch = self._snapshot_cancel_epoch() if cancel_epoch is None else cancel_epoch
 
         if line_q is not None or timeout_seconds is not None:
             q: queue.Queue[Optional[str]]
@@ -849,7 +876,7 @@ class JarvisBrain:
             def _iter_lines():
                 nonlocal last
                 while True:
-                    if self._cancel.is_set():
+                    if self._is_cancelled(eff_epoch):
                         raise InterruptedError("Cancelled by user")
                     now_m = time.monotonic()
                     if now_m - last > idle or now_m > hard_cap:
@@ -895,6 +922,8 @@ class JarvisBrain:
                     self._last_agy_detail = _redact_secrets(f"{tool_name or 'tool'}: {str(step_err)[:180]}")
                 elif tool_name:
                     self._last_agy_detail = f"waiting on tool {tool_name}"
+                if step.get("step_type") == "tool" or tool_name:
+                    self._last_turn_saw_tool = True
                 if step.get("step_type") == "tool" and on_status:
                     tool_name = tool_name or "tool"
                     if step_err:
@@ -953,16 +982,28 @@ class JarvisBrain:
             self.last_tokens = tokens
         self._save_session()
 
+    def _drain_stderr(self, stream, tail: deque[str]) -> None:
+        try:
+            for line in stream:
+                s = line.strip()
+                if s:
+                    tail.append(s)
+        except Exception:
+            pass
+
     def _run_agy_persistent(
         self,
         effective_prompt: str,
         use_session: bool,
         on_status: Optional[Callable[[str], None]],
         on_token: Optional[Callable[[str], None]],
+        cancel_epoch: Optional[int] = None,
     ) -> Optional[BrainReply]:
         """Send a turn over a persistent agy.exe stream-json process to keep MCP alive."""
+        eff_epoch = self._snapshot_cancel_epoch() if cancel_epoch is None else cancel_epoch
         with self._agy_lock:
-            self._cancel.clear()
+            if self._is_cancelled(eff_epoch):
+                return BrainReply(text="Task cancelled, sir.", source="local", retryable=False)
             # Drain any stale frames; if a None sentinel is present, the process died between turns
             saw_eof = False
             if self._agy_q is not None:
@@ -983,6 +1024,7 @@ class JarvisBrain:
             )
             if needs_restart:
                 self.close_persistent_agy()
+                self._agy_stderr_tail.clear()
                 cmd = self._build_agy_cmd(["--input-format", "stream-json"], use_session=use_session)
 
                 try:
@@ -991,7 +1033,7 @@ class JarvisBrain:
                         cwd=str(config.BASE_DIR),
                         stdin=subprocess.PIPE,
                         stdout=subprocess.PIPE,
-                        stderr=subprocess.DEVNULL,
+                        stderr=subprocess.PIPE,
                         text=True,
                         encoding="utf-8",
                         errors="replace",
@@ -1008,10 +1050,20 @@ class JarvisBrain:
                             out_q.put(None)
 
                     threading.Thread(target=_pump, daemon=True).start()
-                    self._agy_proc = proc
-                    self._agy_q = q
-                    self._agy_proc_model = self.model
-                    self._agy_proc_effort = self.effort
+                    if proc.stderr is not None:
+                        threading.Thread(target=self._drain_stderr, args=(proc.stderr, self._agy_stderr_tail), daemon=True).start()
+                    with self._cancel_lock:
+                        if self._cancel_seq != eff_epoch:
+                            cancelled_during_spawn = True
+                        else:
+                            cancelled_during_spawn = False
+                            self._agy_proc = proc
+                            self._agy_q = q
+                            self._agy_proc_model = self.model
+                            self._agy_proc_effort = self.effort
+                    if cancelled_during_spawn:
+                        self._kill_proc_tree(proc)
+                        return BrainReply(text="Task cancelled, sir.", source="local", retryable=False)
                 except FileNotFoundError:
                     return BrainReply(
                         text=f"Antigravity CLI was not found at {config.AGY_BIN}.",
@@ -1024,7 +1076,9 @@ class JarvisBrain:
 
             proc = self._agy_proc
             q = self._agy_q
-            assert proc is not None and proc.stdin is not None and q is not None
+            if proc is None or proc.stdin is None or q is None or self._is_cancelled(eff_epoch):
+                return BrainReply(text="Task cancelled, sir.", source="local", retryable=False)
+            self._agy_stderr_tail.clear()
             try:
                 payload = {
                     "event": "user",
@@ -1040,6 +1094,7 @@ class JarvisBrain:
                         stop_on_result=True,
                         timeout_seconds=float(config.AGY_TIMEOUT_SECONDS),
                         line_q=q,
+                        cancel_epoch=eff_epoch,
                     )
                 )
             except InterruptedError:
@@ -1048,12 +1103,18 @@ class JarvisBrain:
             except TimeoutError as exc:
                 self.close_persistent_agy()
                 return BrainReply(
-                    text=self._format_cool_error(f"timed out: {exc}"),
+                    text=self._format_cool_error(f"timed out: {exc}", stderr_hint=self._stderr_hint()),
                     source="error",
                     retryable=False,
                 )
             except Exception:
                 self.close_persistent_agy()
+                if self._last_turn_saw_tool:
+                    return BrainReply(
+                        text="The uplink dropped after a tool action started, sir — the action may be incomplete. I didn't replay the command automatically; please verify before retrying.",
+                        source="error",
+                        retryable=False,
+                    )
                 return None
 
         if error_msg and "stream input" in error_msg.lower():
@@ -1062,8 +1123,14 @@ class JarvisBrain:
             return None
 
         if not saw_result:
-            # Transient EOF/crash: recycle process for next turn without permanently disabling persistent mode
+            # Never auto-replay a prompt after any tool call has started
             self.close_persistent_agy()
+            if self._last_turn_saw_tool:
+                return BrainReply(
+                    text="The uplink dropped after a tool action started, sir — the action may be incomplete. I didn't replay the command automatically; please verify before retrying.",
+                    source="error",
+                    retryable=False,
+                )
             return None
 
         if conv_id and not error_msg:
@@ -1071,12 +1138,12 @@ class JarvisBrain:
 
         if error_msg:
             return BrainReply(
-                text=self._format_cool_error(error_msg),
+                text=self._format_cool_error(error_msg, stderr_hint=self._stderr_hint()),
                 source="error",
                 conversation_id=conv_id,
                 duration_seconds=duration,
                 tokens=tokens,
-                retryable=self._is_retryable_session_error(error_msg),
+                retryable=self._is_retryable_session_error(error_msg) and not self._last_turn_saw_tool,
             )
 
         text = final_response or "".join(response_chunks).strip()
@@ -1097,7 +1164,9 @@ class JarvisBrain:
         use_session: bool,
         on_status: Optional[Callable[[str], None]],
         on_token: Optional[Callable[[str], None]],
+        cancel_epoch: Optional[int] = None,
     ) -> BrainReply:
+        eff_epoch = self._snapshot_cancel_epoch() if cancel_epoch is None else cancel_epoch
         # On the first turn of a new AI session, inject saved user memory so agy knows it immediately
         effective_prompt = prompt
         if not (use_session and self.conversation_id):
@@ -1106,18 +1175,24 @@ class JarvisBrain:
                 effective_prompt = f"{mem_ctx}\n\n{prompt}"
 
         if not self._persistent_disabled:
-            persistent_reply = self._run_agy_persistent(effective_prompt, use_session, on_status, on_token)
+            persistent_reply = self._run_agy_persistent(
+                effective_prompt, use_session, on_status, on_token, cancel_epoch=eff_epoch
+            )
             if persistent_reply is not None:
                 return persistent_reply
 
+        if self._is_cancelled(eff_epoch):
+            return BrainReply(text="Task cancelled, sir.", source="local", retryable=False)
+
         cmd = self._build_agy_cmd(["-p", effective_prompt], use_session=use_session)
+        stderr_tail: deque[str] = deque(maxlen=20)
 
         try:
             proc = subprocess.Popen(
                 cmd,
                 cwd=str(config.BASE_DIR),
                 stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
@@ -1129,10 +1204,11 @@ class JarvisBrain:
                 source="error",
             )
         except Exception as exc:
-            return BrainReply(text=f"Failed to launch Antigravity CLI: {exc}", source="error")
+            return BrainReply(text=f"Failed to launch Antigravity CLI: {_redact_secrets(str(exc))[:160]}", source="error")
 
+        if proc.stderr is not None:
+            threading.Thread(target=self._drain_stderr, args=(proc.stderr, stderr_tail), daemon=True).start()
         assert proc.stdout is not None
-        self._cancel.clear()
         try:
             conv_id, response_chunks, final_response, duration, tokens, error_msg, _ = self._consume_stream_frames(
                 proc.stdout,
@@ -1140,13 +1216,20 @@ class JarvisBrain:
                 on_token,
                 stop_on_result=False,
                 timeout_seconds=float(config.AGY_TIMEOUT_SECONDS),
+                cancel_epoch=eff_epoch,
             )
         except InterruptedError:
             self._kill_proc_tree(proc)
             return BrainReply(text="Task cancelled, sir.", source="local", retryable=False)
         except TimeoutError as exc:
             self._kill_proc_tree(proc)
-            return BrainReply(text=self._format_cool_error(f"timed out: {exc}"), source="error")
+            return BrainReply(
+                text=self._format_cool_error(
+                    f"timed out: {exc}",
+                    stderr_hint=_redact_secrets(" ".join(list(stderr_tail)[-6:])),
+                ),
+                source="error",
+            )
 
         try:
             proc.wait(timeout=3.0)
@@ -1158,12 +1241,15 @@ class JarvisBrain:
 
         if error_msg:
             return BrainReply(
-                text=self._format_cool_error(error_msg),
+                text=self._format_cool_error(
+                    error_msg,
+                    stderr_hint=_redact_secrets(" ".join(list(stderr_tail)[-6:])),
+                ),
                 source="error",
                 conversation_id=conv_id,
                 duration_seconds=duration,
                 tokens=tokens,
-                retryable=self._is_retryable_session_error(error_msg),
+                retryable=self._is_retryable_session_error(error_msg) and not self._last_turn_saw_tool,
             )
 
         text = final_response or "".join(response_chunks).strip()
