@@ -145,6 +145,46 @@ class _AdaptiveGain:
         return (boosted * 32767.0).astype(np.int16)
 
 
+_CUDA_DLLS_CONFIGURED = False
+
+
+def _configure_cuda_dll_paths() -> None:
+    """Register PyTorch/NVIDIA CUDA & cuDNN DLL directories without importing torch."""
+    global _CUDA_DLLS_CONFIGURED
+    if _CUDA_DLLS_CONFIGURED:
+        return
+    _CUDA_DLLS_CONFIGURED = True
+    try:
+        import site
+
+        dll_dirs: list[str] = []
+        for sp in site.getsitepackages():
+            torch_lib = os.path.join(sp, "torch", "lib")
+            if os.path.isdir(torch_lib):
+                dll_dirs.append(torch_lib)
+            nvidia_dir = os.path.join(sp, "nvidia")
+            if os.path.isdir(nvidia_dir):
+                for pkg in os.listdir(nvidia_dir):
+                    bin_dir = os.path.join(nvidia_dir, pkg, "bin")
+                    if os.path.isdir(bin_dir):
+                        dll_dirs.append(bin_dir)
+        path_parts = os.environ.get("PATH", "").split(os.pathsep)
+        for d in dll_dirs:
+            if hasattr(os, "add_dll_directory"):
+                try:
+                    os.add_dll_directory(d)
+                except Exception:
+                    pass
+            if d not in path_parts:
+                path_parts.insert(0, d)
+        os.environ["PATH"] = os.pathsep.join(path_parts)
+    except Exception:
+        pass
+
+
+_SPECTRUM_CACHE: dict[tuple[int, int, int], tuple[np.ndarray, list[np.ndarray]]] = {}
+
+
 class VoiceOutput:
     """Interruptible offline natural neural TTS (Kokoro-82M streaming + Piper + SAPI5 fallback)."""
 
@@ -268,16 +308,33 @@ class VoiceOutput:
         n = len(block)
         if n < 32:
             return [0.0] * num_bins
-        win = np.hanning(n).astype(np.float32)
+        cache_key = (n, sample_rate, num_bins)
+        cached = _SPECTRUM_CACHE.get(cache_key)
+        if cached is None:
+            win = np.hanning(n).astype(np.float32)
+            freqs = np.fft.rfftfreq(n, d=1.0 / sample_rate)
+            edges = np.geomspace(85.0, min(6000.0, sample_rate * 0.48), num_bins + 1)
+            masks = [(freqs >= edges[i]) & (freqs < edges[i + 1]) for i in range(num_bins)]
+            cached = (win, masks)
+            if len(_SPECTRUM_CACHE) > 16:
+                _SPECTRUM_CACHE.clear()
+            _SPECTRUM_CACHE[cache_key] = cached
+        win, masks = cached
         mag = np.abs(np.fft.rfft(block * win)) / max(1.0, n * 0.5)
-        freqs = np.fft.rfftfreq(n, d=1.0 / sample_rate)
-        edges = np.geomspace(85.0, min(6000.0, sample_rate * 0.48), num_bins + 1)
-        bands: list[float] = []
-        for i in range(num_bins):
-            mask = (freqs >= edges[i]) & (freqs < edges[i + 1])
-            val = float(np.mean(mag[mask])) if np.any(mask) else 0.0
-            bands.append(round(min(1.0, val * 14.0), 3))
-        return bands
+        return [
+            round(min(1.0, (float(np.mean(mag[m])) if np.any(m) else 0.0) * 14.0), 3)
+            for m in masks
+        ]
+
+    def get_status(self) -> dict[str, Any]:
+        """Return lightweight TTS pipeline status without loading models."""
+        return {
+            "voice": self.voice,
+            "is_speaking": self._is_speaking,
+            "kokoro_loaded": self._kokoro is not None,
+            "kokoro_failed": self._kokoro_failed,
+            "piper_loaded": self._piper is not None,
+        }
 
     def _play_float_audio(
         self,
@@ -625,32 +682,19 @@ class SpeechInput:
             if self._whisper is None:
                 from faster_whisper import WhisperModel
 
-                # Make PyTorch / pip NVIDIA CUDA & cuDNN DLLs discoverable for CTranslate2 on Windows
-                try:
-                    import site
-                    import torch
+                # Register CUDA/cuDNN DLL directories without importing torch
+                _configure_cuda_dll_paths()
 
-                    dll_dirs = [os.path.join(os.path.dirname(torch.__file__), "lib")]
-                    for sp in site.getsitepackages():
-                        nvidia_dir = os.path.join(sp, "nvidia")
-                        if os.path.isdir(nvidia_dir):
-                            for pkg in os.listdir(nvidia_dir):
-                                dll_dirs.append(os.path.join(nvidia_dir, pkg, "bin"))
-                    for d in dll_dirs:
-                        if os.path.isdir(d):
-                            if hasattr(os, "add_dll_directory"):
-                                os.add_dll_directory(d)
-                            os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
-                except Exception:
-                    pass
-
-                # Try configured CUDA float16 first (with encode probe), then fall back to CPU int8
-                candidates = [
+                # Try configured device first (with encode probe for CUDA), then fall back to CPU int8
+                candidates: list[tuple[str, str, bool]] = [
                     (config.WHISPER_DEVICE, config.WHISPER_COMPUTE_TYPE, True),
-                    ("cpu", "int8", True),
-                    (config.WHISPER_DEVICE, config.WHISPER_COMPUTE_TYPE, False),
-                    ("cpu", "int8", False),
                 ]
+                if config.WHISPER_DEVICE != "cpu":
+                    candidates.append(("cpu", "int8", True))
+                candidates.append((config.WHISPER_DEVICE, config.WHISPER_COMPUTE_TYPE, False))
+                if config.WHISPER_DEVICE != "cpu":
+                    candidates.append(("cpu", "int8", False))
+
                 last_err: Optional[Exception] = None
                 for dev, ctype, local_only in candidates:
                     try:
@@ -689,6 +733,17 @@ class SpeechInput:
                     self._oww = Model(wakeword_models=["hey_jarvis"], inference_framework="onnx")
                 self._wake_model_key = next(iter(self._oww.models.keys()))
                 self._vad = VAD()
+
+    def get_status(self) -> dict[str, Any]:
+        """Return lightweight STT/wake-word status without triggering model loads."""
+        return {
+            "whisper_loaded": self._whisper is not None,
+            "whisper_model": config.WHISPER_MODEL,
+            "whisper_device": getattr(self, "_whisper_device", config.WHISPER_DEVICE),
+            "oww_loaded": self._oww is not None,
+            "vad_loaded": self._vad is not None,
+            "mic_device": self.device_label,
+        }
 
     def _read_16k_frame(self, stream: sd.InputStream, native_chunk: int) -> np.ndarray:
         raw, _ = stream.read(native_chunk)
@@ -815,6 +870,12 @@ class SpeechInput:
                                         if len(trailing) >= 3:
                                             return "command", trailing
                                         return "wake", None
+            except Exception as exc:
+                if on_debug:
+                    on_debug(f"Mic stream error (retrying): {exc}")
+                if on_level:
+                    on_level(0.0)
+                time.sleep(1.0)
             finally:
                 self._mic_lock.release()
 
