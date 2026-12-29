@@ -4,6 +4,13 @@ Activated ONLY when HUD mode is switched to 'api'.
 Exposes exactly one tool (`run_jarvis_task`) that delegates to the existing
 brain.ask() path so all local fast-paths, memory, MCP tools, and agy.exe
 deny rules remain enforced in Python.
+
+Features:
+- Continuous session until End, switch to AGY, or 5-min (300s) silence.
+- Live captions for both user and JARVIS.
+- Mute toggle, Gemini voice selection, echo suppression during playback.
+- Session resumption & bounded reconnect on GoAway / transient drops.
+- Non-blocking async tool execution when supported by the SDK/model.
 """
 
 from __future__ import annotations
@@ -44,10 +51,13 @@ _SYSTEM_INSTRUCTION = (
     "You are J.A.R.V.I.S., a crisp, calm, helpful British AI assistant. "
     "Keep spoken replies brief and natural. "
     "For ANY action on the PC, browser, timers, memory, or live system status, "
-    "call the single tool `run_jarvis_task` with a clear natural-language instruction "
-    "and summarize the returned result concisely for the user. "
-    "Never claim you completed an action without calling `run_jarvis_task`."
+    "call the single tool `run_jarvis_task` with a clear natural-language instruction. "
+    "You may keep chatting naturally while a task runs in the background, "
+    "but NEVER claim a task succeeded or report its outcome before `run_jarvis_task` returns its result."
 )
+
+ECHO_TAIL_SECONDS = 0.25
+MAX_RECONNECTS = 3
 
 
 def classify_live_error(exc: Exception) -> tuple[str, str]:
@@ -66,7 +76,7 @@ def classify_live_error(exc: Exception) -> tuple[str, str]:
 
 
 class GeminiLiveSession:
-    """Manages one wake-word-triggered Gemini Live bidirectional audio session."""
+    """Manages a continuous Gemini Live bidirectional audio session."""
 
     def __init__(
         self,
@@ -75,22 +85,29 @@ class GeminiLiveSession:
         on_level: Callable[[float], None],
         on_transcript: Callable[[str, str], None],
         on_fallback_to_agy: Callable[[str], None],
+        on_caption: Optional[Callable[[str, str, bool], None]] = None,
+        on_status_change: Optional[Callable[[bool, bool, str], None]] = None,
         on_interrupt: Optional[Callable[[], None]] = None,
         mic_lock: Optional[threading.Lock] = None,
         input_device: Optional[int] = None,
         input_sample_rate: int = 16000,
+        voice_name: Optional[str] = None,
     ) -> None:
         self._run_task = run_task
         self._on_state = on_state
         self._on_level = on_level
         self._on_transcript = on_transcript
         self._on_fallback_to_agy = on_fallback_to_agy
+        self._on_caption = on_caption
+        self._on_status_change = on_status_change
         self._on_interrupt = on_interrupt
         self._mic_lock = mic_lock
         self._input_device = input_device
         self._input_sample_rate = input_sample_rate
+        self._voice_name = voice_name or config.load_live_voice()
 
         self._stop_event = threading.Event()
+        self._muted = False
         self._active = False
         self._lock = threading.Lock()
         self._seen_call_ids: set[str] = set()
@@ -98,10 +115,28 @@ class GeminiLiveSession:
         self._out_q: queue.Queue[Optional[bytes]] = queue.Queue()
         self._last_activity = time.monotonic()
         self._model_speaking = False
+        self._last_playback_end = 0.0
+        self._resume_handle: Optional[str] = None
+        self.connected_model: str = ""
 
     @property
     def is_active(self) -> bool:
         return self._active
+
+    @property
+    def is_muted(self) -> bool:
+        return self._muted
+
+    def set_muted(self, muted: bool) -> None:
+        self._muted = bool(muted)
+        if self._muted and not self._model_speaking:
+            self._on_level(0.0)
+        if self._on_status_change is not None:
+            detail = "Muted" if self._muted else "Listening..."
+            self._on_status_change(self._active, self._muted, detail)
+
+    def _in_echo_guard(self) -> bool:
+        return self._model_speaking or (time.monotonic() - self._last_playback_end) < ECHO_TAIL_SECONDS
 
     def _clear_playback(self) -> None:
         while True:
@@ -109,6 +144,8 @@ class GeminiLiveSession:
                 self._out_q.get_nowait()
             except queue.Empty:
                 break
+        if self._model_speaking:
+            self._last_playback_end = time.monotonic()
         self._model_speaking = False
         self._on_level(0.0)
 
@@ -143,11 +180,58 @@ class GeminiLiveSession:
             if self._stop_event.is_set():
                 self._on_state("IDLE", "Task interrupted")
 
-    def run_blocking(self, initial_text: str = "") -> str:
-        """Run a Live session on the calling thread until idle timeout, stop, or error.
+    def _build_live_config(self, types, resume_handle: Optional[str] = None):
+        # Enable NON_BLOCKING behavior on run_jarvis_task if supported by installed SDK
+        tool_decl = dict(_LIVE_TOOL_DECLARATION)
+        try:
+            if hasattr(types, "FunctionDeclaration") and hasattr(types, "Behavior"):
+                fd = types.FunctionDeclaration(
+                    name=tool_decl["name"],
+                    description=tool_decl["description"],
+                    parameters=tool_decl["parameters"],
+                    behavior=types.Behavior.NON_BLOCKING,
+                )
+                tools_payload = [types.Tool(function_declarations=[fd])]
+            else:
+                tools_payload = [{"function_declarations": [tool_decl]}]
+        except Exception:
+            tools_payload = [{"function_declarations": [tool_decl]}]
 
-        Returns a short exit reason: 'idle', 'stopped', 'go_away', or 'fallback'.
-        """
+        speech_cfg = None
+        try:
+            speech_cfg = types.SpeechConfig(
+                voice_config=types.VoiceConfig(
+                    prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=self._voice_name)
+                )
+            )
+        except Exception:
+            speech_cfg = None
+
+        resumption_cfg = None
+        try:
+            resumption_cfg = types.SessionResumptionConfig(handle=resume_handle) if resume_handle else types.SessionResumptionConfig()
+        except Exception:
+            resumption_cfg = None
+
+        kwargs = dict(
+            response_modalities=["AUDIO"],
+            system_instruction=_SYSTEM_INSTRUCTION,
+            output_audio_transcription=types.AudioTranscriptionConfig(),
+            input_audio_transcription=types.AudioTranscriptionConfig(),
+            tools=tools_payload,
+            context_window_compression=types.ContextWindowCompressionConfig(
+                trigger_tokens=28000,
+                sliding_window=types.SlidingWindow(target_tokens=14000),
+            ),
+        )
+        if speech_cfg is not None:
+            kwargs["speech_config"] = speech_cfg
+        if resumption_cfg is not None:
+            kwargs["session_resumption"] = resumption_cfg
+        return types.LiveConnectConfig(**kwargs)
+
+    def run_blocking(self, initial_text: str = "") -> str:
+        """Run a continuous Live session until End, switch to AGY, idle timeout, or fatal error."""
         api_key = config.load_gemini_api_key()
         if not api_key:
             self._on_fallback_to_agy(
@@ -162,14 +246,17 @@ class GeminiLiveSession:
             self._task_started = False
             self._active = True
             self._last_activity = time.monotonic()
+            self._resume_handle = None
+
+        if self._on_status_change is not None:
+            self._on_status_change(True, self._muted, "Connecting to Gemini Live...")
 
         try:
-            reason = asyncio.run(self._run_async(api_key, initial_text=initial_text))
-            return reason
+            return asyncio.run(self._run_async(api_key, initial_text=initial_text))
         except Exception as exc:
             if self._stop_event.is_set():
                 return "stopped"
-            kind, msg = classify_live_error(exc)
+            _, msg = classify_live_error(exc)
             if self._task_started:
                 msg = f"{msg} Note: an action was already started and may be incomplete; it was not replayed."
             self._on_fallback_to_agy(msg)
@@ -178,6 +265,8 @@ class GeminiLiveSession:
             self._clear_playback()
             with self._lock:
                 self._active = False
+            if self._on_status_change is not None:
+                self._on_status_change(False, self._muted, "Session ended")
             self._on_level(0.0)
 
     async def _run_async(self, api_key: str, initial_text: str = "") -> str:
@@ -185,49 +274,59 @@ class GeminiLiveSession:
         from google.genai import types
 
         client = genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
-        live_cfg = types.LiveConnectConfig(
-            response_modalities=["AUDIO"],
-            system_instruction=_SYSTEM_INSTRUCTION,
-            output_audio_transcription=types.AudioTranscriptionConfig(),
-            input_audio_transcription=types.AudioTranscriptionConfig(),
-            tools=[{"function_declarations": [_LIVE_TOOL_DECLARATION]}],
-            context_window_compression=types.ContextWindowCompressionConfig(
-                trigger_tokens=28000,
-                sliding_window=types.SlidingWindow(target_tokens=14000),
-            ),
-        )
-
         models_to_try = [config.GEMINI_LIVE_MODEL]
         if config.GEMINI_LIVE_FALLBACK_MODEL and config.GEMINI_LIVE_FALLBACK_MODEL != config.GEMINI_LIVE_MODEL:
             models_to_try.append(config.GEMINI_LIVE_FALLBACK_MODEL)
 
-        last_exc: Optional[Exception] = None
-        for idx, model_id in enumerate(models_to_try):
-            if self._stop_event.is_set():
-                return "stopped"
-            try:
-                async with client.aio.live.connect(model=model_id, config=live_cfg) as session:
-                    return await self._drive_session(session, types, initial_text=initial_text)
-            except Exception as exc:
-                last_exc = exc
-                kind, _ = classify_live_error(exc)
-                # Try backup model only when primary model is unavailable/unsupported and no tool started
-                if idx == 0 and len(models_to_try) > 1 and kind == "model" and not self._task_started:
-                    continue
-                raise
-        if last_exc is not None:
-            raise last_exc
+        reconnects = 0
+        pending_text = initial_text
+        while not self._stop_event.is_set():
+            last_exc: Optional[Exception] = None
+            reason = "stopped"
+            for idx, model_id in enumerate(models_to_try):
+                if self._stop_event.is_set():
+                    return "stopped"
+                live_cfg = self._build_live_config(types, resume_handle=self._resume_handle)
+                try:
+                    async with client.aio.live.connect(model=model_id, config=live_cfg) as session:
+                        self.connected_model = model_id
+                        if self._on_status_change is not None:
+                            self._on_status_change(True, self._muted, f"Live · {model_id}")
+                        reason = await self._drive_session(session, types, initial_text=pending_text)
+                        pending_text = ""
+                        last_exc = None
+                        break
+                except Exception as exc:
+                    last_exc = exc
+                    kind, _ = classify_live_error(exc)
+                    if idx == 0 and len(models_to_try) > 1 and kind == "model" and not self._task_started:
+                        continue
+                    if kind == "network" and reconnects < MAX_RECONNECTS and not self._stop_event.is_set():
+                        reconnects += 1
+                        if self._on_status_change is not None:
+                            self._on_status_change(True, self._muted, f"Reconnecting ({reconnects}/{MAX_RECONNECTS})...")
+                        await asyncio.sleep(min(4.0, 1.0 * reconnects))
+                        break
+                    raise
+
+            if last_exc is not None:
+                continue
+            if reason == "go_away" and reconnects < MAX_RECONNECTS and not self._stop_event.is_set():
+                reconnects += 1
+                if self._on_status_change is not None:
+                    self._on_status_change(True, self._muted, "Refreshing Live connection...")
+                await asyncio.sleep(0.5)
+                continue
+            return reason
         return "stopped"
 
     async def _drive_session(self, session, types, initial_text: str = "") -> str:
         loop = asyncio.get_running_loop()
         mic_q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=64)
         self._last_activity = time.monotonic()
-        self._on_state("LISTENING", "Gemini Live active — speak freely...")
+        self._on_state("LISTENING", "Muted" if self._muted else "Gemini Live active — speak freely...")
 
-        # Speaker playback thread (24 kHz int16 mono) with RMS lip-sync tap
-        spk_done = threading.Event()
-
+        # Speaker playback thread (24 kHz int16 mono) with RMS lip-sync tap & echo tail timestamp
         def _speaker_worker() -> None:
             try:
                 with sd.OutputStream(
@@ -242,12 +341,11 @@ class GeminiLiveSession:
                         except queue.Empty:
                             if self._model_speaking:
                                 self._model_speaking = False
+                                self._last_playback_end = time.monotonic()
                                 self._on_level(0.0)
-                                self._on_state("LISTENING", "Gemini Live listening...")
+                                self._on_state("LISTENING", "Muted" if self._muted else "Gemini Live listening...")
                             continue
-                        if chunk is None:
-                            break
-                        if self._stop_event.is_set():
+                        if chunk is None or self._stop_event.is_set():
                             break
                         samples = np.frombuffer(chunk, dtype=np.int16)
                         if len(samples) == 0:
@@ -262,15 +360,16 @@ class GeminiLiveSession:
             except Exception:
                 pass
             finally:
+                self._last_playback_end = time.monotonic()
+                self._model_speaking = False
                 self._on_level(0.0)
-                spk_done.set()
 
         spk_thread = threading.Thread(target=_speaker_worker, daemon=True)
         spk_thread.start()
 
-        # Mic capture stream (16 kHz int16 mono)
+        # Mic capture stream (16 kHz int16 mono) with mute + echo suppression
         def _mic_cb(indata, frames, time_info, status) -> None:
-            if self._stop_event.is_set():
+            if self._stop_event.is_set() or self._muted or self._in_echo_guard():
                 return
             pcm = (np.clip(indata[:, 0], -1.0, 1.0) * 32767.0).astype(np.int16)
             rms = float(np.sqrt(np.mean(np.square(indata[:, 0]))))
@@ -287,6 +386,8 @@ class GeminiLiveSession:
         async def _send_mic() -> None:
             if initial_text:
                 self._on_transcript("user", initial_text)
+                if self._on_caption:
+                    self._on_caption("user", initial_text, True)
                 self._on_state("THINKING", "Gemini Live thinking...")
                 await session.send_client_content(
                     turns={"role": "user", "parts": [{"text": initial_text}]},
@@ -297,9 +398,39 @@ class GeminiLiveSession:
                     data = await asyncio.wait_for(mic_q.get(), timeout=0.2)
                 except asyncio.TimeoutError:
                     continue
+                if self._muted or self._in_echo_guard():
+                    continue
                 await session.send_realtime_input(
                     audio=types.Blob(data=data, mime_type="audio/pcm;rate=16000")
                 )
+
+        bg_tool_tasks: set[asyncio.Task] = set()
+
+        async def _handle_tool_calls(fcalls) -> None:
+            responses = []
+            for fc in fcalls:
+                cid = str(getattr(fc, "id", "") or "")
+                fname = str(getattr(fc, "name", "") or "")
+                fargs = dict(getattr(fc, "args", None) or {})
+                if fname != "run_jarvis_task":
+                    result_text = f"Tool '{fname}' is not allowed in Live mode."
+                else:
+                    instruction = str(fargs.get("instruction") or "").strip()
+                    if not instruction:
+                        result_text = "Missing instruction."
+                    else:
+                        result_text = await asyncio.to_thread(
+                            self._execute_tool_once, cid, instruction
+                        )
+                responses.append(
+                    types.FunctionResponse(
+                        id=cid or None,
+                        name=fname,
+                        response={"result": result_text},
+                    )
+                )
+            if responses and not self._stop_event.is_set():
+                await session.send_tool_response(function_responses=responses)
 
         async def _recv_server() -> str:
             jarvis_buf: list[str] = []
@@ -307,6 +438,11 @@ class GeminiLiveSession:
             async for message in session.receive():
                 if self._stop_event.is_set():
                     return "stopped"
+                sru = getattr(message, "session_resumption_update", None)
+                if sru is not None:
+                    nh = getattr(sru, "new_handle", None)
+                    if nh:
+                        self._resume_handle = str(nh)
                 if getattr(message, "go_away", None) is not None:
                     return "go_away"
 
@@ -321,10 +457,14 @@ class GeminiLiveSession:
                     if in_tr and getattr(in_tr, "text", None):
                         user_buf.append(in_tr.text)
                         self._last_activity = time.monotonic()
+                        if self._on_caption:
+                            self._on_caption("user", "".join(user_buf).strip(), False)
                     out_tr = getattr(sc, "output_transcription", None)
                     if out_tr and getattr(out_tr, "text", None):
                         jarvis_buf.append(out_tr.text)
                         self._last_activity = time.monotonic()
+                        if self._on_caption:
+                            self._on_caption("jarvis", "".join(jarvis_buf).strip(), False)
                     model_turn = getattr(sc, "model_turn", None)
                     if model_turn and getattr(model_turn, "parts", None):
                         for part in model_turn.parts:
@@ -334,38 +474,23 @@ class GeminiLiveSession:
                                 self._out_q.put(inline.data)
                     if getattr(sc, "turn_complete", False):
                         if user_buf:
-                            self._on_transcript("user", "".join(user_buf).strip())
+                            full_u = "".join(user_buf).strip()
+                            self._on_transcript("user", full_u)
+                            if self._on_caption:
+                                self._on_caption("user", full_u, True)
                             user_buf.clear()
                         if jarvis_buf:
-                            self._on_transcript("jarvis", "".join(jarvis_buf).strip())
+                            full_j = "".join(jarvis_buf).strip()
+                            self._on_transcript("jarvis", full_j)
+                            if self._on_caption:
+                                self._on_caption("jarvis", full_j, True)
                             jarvis_buf.clear()
 
                 tc = getattr(message, "tool_call", None)
                 if tc and getattr(tc, "function_calls", None):
-                    responses = []
-                    for fc in tc.function_calls:
-                        cid = str(getattr(fc, "id", "") or "")
-                        fname = str(getattr(fc, "name", "") or "")
-                        fargs = dict(getattr(fc, "args", None) or {})
-                        if fname != "run_jarvis_task":
-                            result_text = f"Tool '{fname}' is not allowed in Live mode."
-                        else:
-                            instruction = str(fargs.get("instruction") or "").strip()
-                            if not instruction:
-                                result_text = "Missing instruction."
-                            else:
-                                result_text = await asyncio.to_thread(
-                                    self._execute_tool_once, cid, instruction
-                                )
-                        responses.append(
-                            types.FunctionResponse(
-                                id=cid or None,
-                                name=fname,
-                                response={"result": result_text},
-                            )
-                        )
-                    if responses and not self._stop_event.is_set():
-                        await session.send_tool_response(function_responses=responses)
+                    task = asyncio.create_task(_handle_tool_calls(tc.function_calls))
+                    bg_tool_tasks.add(task)
+                    task.add_done_callback(bg_tool_tasks.discard)
             return "go_away"
 
         async def _idle_watchdog() -> str:
@@ -399,6 +524,10 @@ class GeminiLiveSession:
                 for task in pending:
                     task.cancel()
                 await asyncio.gather(*pending, return_exceptions=True)
+                for t in list(bg_tool_tasks):
+                    t.cancel()
+                if bg_tool_tasks:
+                    await asyncio.gather(*bg_tool_tasks, return_exceptions=True)
                 for task in done:
                     if not task.cancelled():
                         exc = task.exception()

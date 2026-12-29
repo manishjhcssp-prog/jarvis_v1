@@ -28,6 +28,10 @@ class HudBridge:
         self.model: str = config.DEFAULT_MODEL
         self.voice: str = config.DEFAULT_VOICE
         self.voice_mode: str = config.load_voice_mode()
+        self.live_voice: str = config.load_live_voice()
+        self.live_active: bool = False
+        self.live_muted: bool = False
+        self.live_detail: str = ""
         self.audio_level: float = 0.0
         self.messages: list[dict[str, Any]] = []
         self._msg_seq: int = 0
@@ -48,6 +52,9 @@ class HudBridge:
         self.on_change_model: Optional[Callable[[str], None]] = None
         self.on_change_voice: Optional[Callable[[str], None]] = None
         self.on_change_voice_mode: Optional[Callable[[str], None]] = None
+        self.on_end_live: Optional[Callable[[], None]] = None
+        self.on_toggle_live_mute: Optional[Callable[[bool], None]] = None
+        self.on_change_live_voice: Optional[Callable[[str], None]] = None
         self.on_reset_session: Optional[Callable[[], None]] = None
         self.on_check_connection: Optional[Callable[[], dict[str, Any]]] = None
 
@@ -133,7 +140,20 @@ class HudBridge:
 
     def set_voice_mode(self, mode: str) -> None:
         self.voice_mode = "api" if str(mode).strip().lower() == "api" else "agy"
-        self._emit({"type": "config", "model": self.model, "voice": self.voice, "voice_mode": self.voice_mode, "wake_enabled": self.wake_enabled})
+        self._emit({"type": "config", "model": self.model, "voice": self.voice, "voice_mode": self.voice_mode, "live_voice": self.live_voice, "wake_enabled": self.wake_enabled})
+
+    def set_live_voice(self, voice_name: str) -> None:
+        self.live_voice = voice_name
+        self._emit({"type": "config", "model": self.model, "voice": self.voice, "voice_mode": self.voice_mode, "live_voice": self.live_voice, "wake_enabled": self.wake_enabled})
+
+    def set_live_status(self, active: bool, muted: bool, detail: str = "") -> None:
+        self.live_active = bool(active)
+        self.live_muted = bool(muted)
+        self.live_detail = detail
+        self._emit({"type": "live_status", "active": self.live_active, "muted": self.live_muted, "detail": self.live_detail})
+
+    def emit_live_caption(self, role: str, text: str, final: bool = False) -> None:
+        self._emit({"type": "live_caption", "role": role, "text": text, "final": bool(final)})
 
     def snapshot(self) -> dict[str, Any]:
         stats = {}
@@ -150,6 +170,11 @@ class HudBridge:
             "models": [{"id": m[0], "label": m[1]} for m in config.AVAILABLE_MODELS],
             "voice": self.voice,
             "voice_mode": self.voice_mode,
+            "live_voice": self.live_voice,
+            "live_voices": [{"id": v[0], "label": v[1]} for v in config.AVAILABLE_LIVE_VOICES],
+            "live_active": self.live_active,
+            "live_muted": self.live_muted,
+            "live_detail": self.live_detail,
             "voices": [{"id": v[0], "label": v[1]} for v in config.AVAILABLE_VOICES],
             "messages": self.messages,
             "stats": stats,
@@ -377,6 +402,12 @@ def create_app(bridge: HudBridge) -> FastAPI:
                         bridge._emit({"type": "config", "model": bridge.model, "voice": bridge.voice, "voice_mode": bridge.voice_mode, "wake_enabled": bridge.wake_enabled})
                     elif action == "set_voice_mode" and data.get("mode") and bridge.on_change_voice_mode:
                         threading.Thread(target=bridge.on_change_voice_mode, args=(str(data["mode"]),), daemon=True).start()
+                    elif action == "end_live" and bridge.on_end_live:
+                        threading.Thread(target=bridge.on_end_live, daemon=True).start()
+                    elif action == "toggle_live_mute" and bridge.on_toggle_live_mute:
+                        bridge.on_toggle_live_mute(bool(data.get("muted", False)))
+                    elif action == "set_live_voice" and data.get("voice") and bridge.on_change_live_voice:
+                        threading.Thread(target=bridge.on_change_live_voice, args=(str(data["voice"]),), daemon=True).start()
                     elif action == "set_model" and data.get("model") and bridge.on_change_model:
                         bridge.on_change_model(str(data["model"]))
                     elif action == "set_voice" and data.get("voice") and bridge.on_change_voice:

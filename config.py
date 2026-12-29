@@ -118,8 +118,16 @@ VOICE_MODE_FILE = DATA_DIR / "voice_mode.json"
 DEFAULT_VOICE_MODE = "agy"
 GEMINI_LIVE_MODEL = os.environ.get("JARVIS_LIVE_MODEL", "gemini-4-live")
 GEMINI_LIVE_FALLBACK_MODEL = os.environ.get("JARVIS_LIVE_FALLBACK_MODEL", "gemini-3.8-live")
-GEMINI_LIVE_IDLE_TIMEOUT = float(os.environ.get("JARVIS_LIVE_IDLE_TIMEOUT", "20"))
+GEMINI_LIVE_IDLE_TIMEOUT = float(os.environ.get("JARVIS_LIVE_IDLE_TIMEOUT", "300"))
 GEMINI_LIVE_OUT_SAMPLE_RATE = 24000
+DEFAULT_LIVE_VOICE = os.environ.get("JARVIS_LIVE_VOICE", "Charon")
+AVAILABLE_LIVE_VOICES = [
+    ("Charon", "Live: Charon (Deep · Calm)"),
+    ("Puck", "Live: Puck (Lively)"),
+    ("Kore", "Live: Kore (Clear)"),
+    ("Fenrir", "Live: Fenrir (Bold)"),
+    ("Aoede", "Live: Aoede (Warm)"),
+]
 GEMINI_API_KEY_FILE = (
     Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
     / "JARVIS"
@@ -140,31 +148,55 @@ def load_gemini_api_key() -> str:
     return ""
 
 
-def load_voice_mode() -> str:
-    """Load persisted HUD mode ('agy' or 'api'), defaulting to 'agy'."""
+def _load_voice_prefs() -> dict:
     try:
         if VOICE_MODE_FILE.is_file():
             import json
             data = json.loads(VOICE_MODE_FILE.read_text(encoding="utf-8"))
-            mode = str((data or {}).get("mode", "")).strip().lower()
-            if mode in ("agy", "api"):
-                return mode
+            if isinstance(data, dict):
+                return data
     except Exception:
         pass
-    return DEFAULT_VOICE_MODE
+    return {}
+
+
+def _save_voice_prefs(updates: dict) -> None:
+    try:
+        import json
+        VOICE_MODE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        data = _load_voice_prefs()
+        data.update(updates)
+        tmp = VOICE_MODE_FILE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        os.replace(tmp, VOICE_MODE_FILE)
+    except Exception:
+        pass
+
+
+def load_voice_mode() -> str:
+    """Load persisted HUD mode ('agy' or 'api'), defaulting to 'agy'."""
+    mode = str(_load_voice_prefs().get("mode", "")).strip().lower()
+    return mode if mode in ("agy", "api") else DEFAULT_VOICE_MODE
 
 
 def save_voice_mode(mode: str) -> None:
     """Persist HUD mode atomically."""
     clean = "api" if str(mode).strip().lower() == "api" else "agy"
-    try:
-        import json
-        VOICE_MODE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        tmp = VOICE_MODE_FILE.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps({"mode": clean}, indent=2), encoding="utf-8")
-        os.replace(tmp, VOICE_MODE_FILE)
-    except Exception:
-        pass
+    _save_voice_prefs({"mode": clean})
+
+
+def load_live_voice() -> str:
+    """Load persisted Gemini Live voice name."""
+    v = str(_load_voice_prefs().get("live_voice", "")).strip()
+    valid = {item[0] for item in AVAILABLE_LIVE_VOICES}
+    return v if v in valid else DEFAULT_LIVE_VOICE
+
+
+def save_live_voice(voice_name: str) -> None:
+    """Persist Gemini Live voice name atomically."""
+    valid = {item[0] for item in AVAILABLE_LIVE_VOICES}
+    clean = voice_name if voice_name in valid else DEFAULT_LIVE_VOICE
+    _save_voice_prefs({"live_voice": clean})
 
 # Universal UI Control (App Discovery + Windows UIA + Kill Switch)
 UI_CONTROL_ENABLED = os.environ.get("JARVIS_UI_CONTROL", "1").strip().lower() not in {"0", "false", "no", "off"}

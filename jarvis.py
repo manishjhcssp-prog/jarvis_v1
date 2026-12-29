@@ -173,6 +173,9 @@ class JarvisApp:
         self.hud.on_change_model = self._set_model
         self.hud.on_change_voice = self._set_voice
         self.hud.on_change_voice_mode = self._set_voice_mode
+        self.hud.on_end_live = self._end_live_session
+        self.hud.on_toggle_live_mute = self._set_live_muted
+        self.hud.on_change_live_voice = self._set_live_voice
         self.hud.on_reset_session = self._reset_session
         self.hud.on_check_connection = self.brain.check_cli_connection
 
@@ -196,6 +199,7 @@ class JarvisApp:
             self._voice_mode = "agy"
             config.save_voice_mode("agy")
             self.hud.set_voice_mode("agy")
+            self.hud.set_live_status(False, False, "")
             msg = (
                 "Cannot switch to API mode: Gemini API key not found. "
                 f"Set GEMINI_API_KEY or create {config.GEMINI_API_KEY_FILE}."
@@ -206,15 +210,45 @@ class JarvisApp:
         self._voice_mode = target
         config.save_voice_mode(target)
         self.hud.set_voice_mode(target)
-        label = "API (Gemini Live)" if target == "api" else "AGY (Whisper + CLI + TTS)"
-        self.hud.add_message("jarvis", f"Switched voice mode to {label}, sir.", meta="mode")
-        self.hud.set_state("IDLE", f"Mode: {target.upper()} — say 'Hey Jarvis'")
+        if target == "api":
+            self.hud.add_message("jarvis", "Starting Gemini Live session, sir.", meta="mode")
+            if self.enable_voice:
+                threading.Thread(target=self._run_live_session, daemon=True).start()
+            else:
+                self.hud.set_state("IDLE", "Mode: API (voice disabled)")
+        else:
+            self.hud.set_live_status(False, False, "")
+            self.hud.add_message("jarvis", "Switched back to AGY (Whisper + CLI + TTS), sir.", meta="mode")
+            self.hud.set_state("IDLE", "Mode: AGY — say 'Hey Jarvis'")
+
+    def _end_live_session(self) -> None:
+        self._stop_live_session()
+        self.hud.set_live_status(False, False, "Session ended")
+        self.hud.set_state("IDLE", "Live ended — click Mic or API to restart")
+
+    def _set_live_muted(self, muted: bool) -> None:
+        with self._live_lock:
+            sess = self._live_session
+        if sess is not None:
+            sess.set_muted(muted)
+        else:
+            self.hud.set_live_status(False, muted, "Muted" if muted else "Ready")
+
+    def _set_live_voice(self, voice_name: str) -> None:
+        config.save_live_voice(voice_name)
+        self.hud.set_live_voice(voice_name)
+        with self._live_lock:
+            was_active = self._live_session is not None and self._live_session.is_active
+        if was_active and self._voice_mode == "api" and self.enable_voice:
+            self._stop_live_session()
+            threading.Thread(target=self._run_live_session, daemon=True).start()
 
     def _fallback_to_agy(self, reason: str) -> None:
         self._stop_live_session()
         self._voice_mode = "agy"
         config.save_voice_mode("agy")
         self.hud.set_voice_mode("agy")
+        self.hud.set_live_status(False, False, "")
         self.hud.add_message("jarvis", reason, meta="mode-fallback")
         self.hud.set_state("IDLE", "Switched back to AGY mode")
 
@@ -226,10 +260,13 @@ class JarvisApp:
             on_state=self.hud.set_state,
             on_level=self.hud.set_level,
             on_transcript=lambda role, text: self.hud.add_message(role, text, meta="live") if text else None,
+            on_caption=self.hud.emit_live_caption,
+            on_status_change=self.hud.set_live_status,
             on_fallback_to_agy=self._fallback_to_agy,
             on_interrupt=self.brain.cancel_current,
             mic_lock=self.speech_in._mic_lock if self.speech_in is not None else None,
             input_device=self.speech_in._device_idx if self.speech_in is not None else None,
+            voice_name=config.load_live_voice(),
         )
         with self._live_lock:
             self._live_session = sess
@@ -240,10 +277,10 @@ class JarvisApp:
             with self._live_lock:
                 if self._live_session is sess:
                     self._live_session = None
-            if self.hud.wake_enabled:
+            if self.hud.wake_enabled and self._voice_mode == "agy":
                 self.pause_wake_event.clear()
             if self._voice_mode == "api":
-                self.hud.set_state("IDLE", "Mode: API — say 'Hey Jarvis'")
+                self.hud.set_state("IDLE", "Live ended — click Mic or switch mode")
 
     def _trigger_mic(self) -> None:
         self.voice_out.stop()

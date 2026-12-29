@@ -787,6 +787,9 @@
       <select id="modelSelect" title="Antigravity Model"></select>
       <select id="voiceSelect" title="Jarvis Voice"></select>
       <button id="modeToggle" class="wake-btn" title="Switch between AGY (local Whisper + CLI + TTS) and API (Gemini Live)"><span class="wake-pill"></span><span id="modeLbl">Mode: AGY</span></button>
+      <select id="liveVoiceSelect" title="Gemini Live Voice" style="display:none"></select>
+      <button id="liveMuteBtn" class="mini-btn" style="display:none" title="Mute/Unmute Live Mic">Mic: ON</button>
+      <button id="liveEndBtn" class="mini-btn" style="display:none;color:#fca5a5;border-color:rgba(239,68,68,.45)" title="End Gemini Live session">End</button>
       <button id="wakeToggle" class="wake-btn active"><span class="wake-pill"></span><span id="wakeLbl">Wake: ON</span></button>
       <select id="effectsSelect" title="Animation Effects Quality">
         <option value="high">Effects: High</option>
@@ -877,6 +880,9 @@
     const wakeToggle = document.getElementById('wakeToggle');
     const modeToggle = document.getElementById('modeToggle');
     const modeLbl = document.getElementById('modeLbl');
+    const liveVoiceSelect = document.getElementById('liveVoiceSelect');
+    const liveMuteBtn = document.getElementById('liveMuteBtn');
+    const liveEndBtn = document.getElementById('liveEndBtn');
     const themeSelect = document.getElementById('themeSelect');
     const effectsSelect = document.getElementById('effectsSelect');
     const avatarSelect = document.getElementById('avatarSelect');
@@ -906,6 +912,8 @@
     let thinkingEl = null;
     let wakeEnabled = true;
     let voiceMode = 'agy';
+    let liveActive = false;
+    let liveMuted = false;
     let uiDisabled = false;
     let userScrolledUp = false;
     let activeToolName = '';
@@ -2025,6 +2033,20 @@
           voiceMode = (msg.voice_mode === 'api') ? 'api' : 'agy';
           modeLbl.textContent = `Mode: ${voiceMode.toUpperCase()}`;
           modeToggle.classList.toggle('active', voiceMode === 'api');
+          liveVoiceSelect.innerHTML = '';
+          (msg.live_voices || []).forEach((v) => {
+            const opt = document.createElement('option');
+            opt.value = v.id; opt.textContent = v.label;
+            if (v.id === msg.live_voice) opt.selected = true;
+            liveVoiceSelect.appendChild(opt);
+          });
+          liveActive = !!msg.live_active;
+          liveMuted = !!msg.live_muted;
+          const showLive = voiceMode === 'api';
+          liveVoiceSelect.style.display = showLive ? '' : 'none';
+          liveMuteBtn.style.display = showLive ? '' : 'none';
+          liveEndBtn.style.display = showLive ? '' : 'none';
+          liveMuteBtn.textContent = liveMuted ? 'Mic: MUTED' : 'Mic: ON';
 
           modelSelect.innerHTML = '';
           (msg.models || []).forEach((m) => {
@@ -2100,7 +2122,12 @@
             voiceMode = (msg.voice_mode === 'api') ? 'api' : 'agy';
             modeLbl.textContent = `Mode: ${voiceMode.toUpperCase()}`;
             modeToggle.classList.toggle('active', voiceMode === 'api');
+            const showLive = voiceMode === 'api';
+            liveVoiceSelect.style.display = showLive ? '' : 'none';
+            liveMuteBtn.style.display = showLive ? '' : 'none';
+            liveEndBtn.style.display = showLive ? '' : 'none';
           }
+          if (msg.live_voice) liveVoiceSelect.value = msg.live_voice;
           if (msg.model) modelSelect.value = msg.model;
           if (msg.voice) voiceSelect.value = msg.voice;
         } else if (msg.type === 'connection_status') {
@@ -2108,6 +2135,14 @@
           el.className = 'conn-status ' + (msg.ok ? 'ok' : 'err');
           el.textContent = msg.detail || (msg.ok ? 'Connected' : 'Disconnected');
           flashEl(el);
+        } else if (msg.type === 'live_status') {
+          liveActive = !!msg.active;
+          liveMuted = !!msg.muted;
+          liveMuteBtn.textContent = liveMuted ? 'Mic: MUTED' : (liveActive ? 'Mic: LIVE' : 'Mic: OFF');
+          if (msg.detail) document.getElementById('stateDetail').textContent = msg.detail;
+        } else if (msg.type === 'live_caption') {
+          const cap = `${msg.role === 'user' ? 'You' : 'JARVIS'}: ${msg.text}`;
+          document.getElementById('stateDetail').textContent = cap;
         } else if (msg.type === 'ui_status') {
           updateKillState(!!msg.disabled);
         } else if (msg.type === 'tool_event') {
@@ -2170,6 +2205,9 @@
     voiceSelect.onchange = () => sendAction('set_voice', { voice: voiceSelect.value });
     wakeToggle.onclick = () => sendAction('toggle_wake', { enabled: !wakeEnabled });
     modeToggle.onclick = () => sendAction('set_voice_mode', { mode: voiceMode === 'api' ? 'agy' : 'api' });
+    liveMuteBtn.onclick = () => sendAction('toggle_live_mute', { muted: !liveMuted });
+    liveEndBtn.onclick = () => sendAction('end_live');
+    liveVoiceSelect.onchange = () => sendAction('set_live_voice', { voice: liveVoiceSelect.value });
 
     renderEmptyState();
     const savedAvatar = localStorage.getItem('jarvis_hud_avatar') || 'orb';

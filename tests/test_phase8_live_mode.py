@@ -151,10 +151,52 @@ def test_ws_voice_mode_toggle() -> None:
     print("WS_VOICE_MODE_TOGGLE: PASS")
 
 
+def test_live_ux_controls_echo_and_config() -> None:
+    assert config.GEMINI_LIVE_IDLE_TIMEOUT == 300.0
+    orig = config.VOICE_MODE_FILE
+    with tempfile.TemporaryDirectory() as td:
+        config.VOICE_MODE_FILE = Path(td) / "voice_mode.json"
+        assert config.load_live_voice() == config.DEFAULT_LIVE_VOICE
+        config.save_live_voice("Puck")
+        assert config.load_live_voice() == "Puck"
+        config.save_live_voice("InvalidVoice")
+        assert config.load_live_voice() == config.DEFAULT_LIVE_VOICE
+    config.VOICE_MODE_FILE = orig
+
+    statuses: list[tuple[bool, bool, str]] = []
+    sess = live_voice.GeminiLiveSession(
+        run_task=lambda instr: "ok",
+        on_state=lambda s, d: None,
+        on_level=lambda v: None,
+        on_transcript=lambda r, t: None,
+        on_fallback_to_agy=lambda reason: None,
+        on_status_change=lambda a, m, d: statuses.append((a, m, d)),
+    )
+    sess.set_muted(True)
+    assert sess.is_muted is True and statuses[-1][1] is True
+    sess.set_muted(False)
+    assert sess.is_muted is False and statuses[-1][1] is False
+    # Echo guard active while speaking and during tail cooldown
+    sess._model_speaking = True
+    assert sess._in_echo_guard() is True
+    sess._model_speaking = False
+    sess._last_playback_end = time.monotonic()
+    assert sess._in_echo_guard() is True
+    sess._last_playback_end = time.monotonic() - 1.0
+    assert sess._in_echo_guard() is False
+
+    # Verify SDK config builder works cleanly with installed google-genai
+    from google.genai import types
+    cfg = sess._build_live_config(types, resume_handle="test-handle")
+    assert cfg is not None
+    print("LIVE_UX_CONTROLS_ECHO_AND_CONFIG: PASS")
+
+
 if __name__ == "__main__":
     test_mode_persistence_and_default()
     test_single_tool_only_and_idempotency()
     test_error_classification_and_redaction()
     test_missing_key_fallback_and_stop_on_switch()
     test_ws_voice_mode_toggle()
+    test_live_ux_controls_echo_and_config()
     print("ALL_PHASE8_UNIT_TESTS: PASS")
