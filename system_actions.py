@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from typing import Any, Callable, Optional
@@ -441,18 +442,19 @@ def power_control(action: str, delay_seconds: int = 3) -> dict[str, Any]:
     """Shut down, restart, sleep, or cancel a pending Windows shutdown."""
     act = action.lower().strip()
     delay = max(0, min(300, int(delay_seconds)))
+    no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
     try:
         if act == "shutdown":
-            subprocess.run(["shutdown", "/s", "/t", str(delay)], check=True)
+            subprocess.run(["shutdown", "/s", "/t", str(delay)], check=True, creationflags=no_window)
             return {"ok": True, "action": "shutdown", "delay_seconds": delay}
         if act == "restart":
-            subprocess.run(["shutdown", "/r", "/t", str(delay)], check=True)
+            subprocess.run(["shutdown", "/r", "/t", str(delay)], check=True, creationflags=no_window)
             return {"ok": True, "action": "restart", "delay_seconds": delay}
         if act == "cancel":
-            subprocess.run(["shutdown", "/a"], check=True)
+            subprocess.run(["shutdown", "/a"], check=True, creationflags=no_window)
             return {"ok": True, "action": "cancel"}
         if act == "sleep":
-            subprocess.Popen(["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"])
+            subprocess.Popen(["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"], creationflags=no_window)
             return {"ok": True, "action": "sleep"}
         return {"ok": False, "error": f"Unsupported power action '{action}'"}
     except Exception as exc:
