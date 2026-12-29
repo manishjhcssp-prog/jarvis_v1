@@ -34,6 +34,8 @@ class HudBridge:
         self.session_cookie: str = secrets.token_urlsafe(24)
         self._clients: set[WebSocket] = set()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._send_lock: Optional[asyncio.Lock] = None
+        self._check_inflight: bool = False
 
         # Callbacks wired by jarvis.py
         self.on_text_command: Optional[Callable[[str], None]] = None
@@ -49,14 +51,34 @@ class HudBridge:
 
     def attach_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
+        self._send_lock = asyncio.Lock()
+
+    def detach_loop(self) -> None:
+        self._loop = None
+        self._send_lock = None
 
     def _emit(self, payload: dict[str, Any]) -> None:
-        if self._loop is None or not self._clients:
+        loop = self._loop
+        if loop is None or loop.is_closed() or not self._clients:
             return
         msg = json.dumps(payload)
-        asyncio.run_coroutine_threadsafe(self._broadcast(msg), self._loop)
+        try:
+            asyncio.run_coroutine_threadsafe(self._broadcast(msg), loop)
+        except RuntimeError:
+            # Loop shutting down
+            pass
 
     async def _broadcast(self, text: str) -> None:
+        if not self._clients:
+            return
+        lock = self._send_lock
+        if lock is not None:
+            async with lock:
+                await self._broadcast_unlocked(text)
+        else:
+            await self._broadcast_unlocked(text)
+
+    async def _broadcast_unlocked(self, text: str) -> None:
         dead = []
         for ws in list(self._clients):
             try:
@@ -65,6 +87,15 @@ class HudBridge:
                 dead.append(ws)
         for ws in dead:
             self._clients.discard(ws)
+
+    async def close_all_clients(self, code: int = 1001) -> None:
+        clients = list(self._clients)
+        self._clients.clear()
+        for ws in clients:
+            try:
+                await ws.close(code=code)
+            except Exception:
+                pass
 
     def set_state(self, state: str, detail: str = "") -> None:
         self.state = state
@@ -173,8 +204,15 @@ def create_app(bridge: HudBridge) -> FastAPI:
                                 except Exception:
                                     pass
                     st = ui_control._read_state()
-                    for aid, ap in (st.get("pending_approvals") or {}).items():
-                        if ap.get("status") == "pending" and aid not in seen_approvals:
+                    pending = st.get("pending_approvals") or {}
+                    # Prune resolved/expired IDs so seen_approvals stays bounded
+                    active_pending_ids = {
+                        aid for aid, ap in pending.items() if ap.get("status") == "pending"
+                    }
+                    seen_approvals.intersection_update(active_pending_ids)
+                    for aid in active_pending_ids:
+                        if aid not in seen_approvals:
+                            ap = pending[aid]
                             seen_approvals.add(aid)
                             await bridge._broadcast(
                                 json.dumps(
@@ -188,6 +226,8 @@ def create_app(bridge: HudBridge) -> FastAPI:
                                     }
                                 )
                             )
+                except asyncio.CancelledError:
+                    raise
                 except Exception:
                     pass
 
@@ -196,6 +236,12 @@ def create_app(bridge: HudBridge) -> FastAPI:
             yield
         finally:
             task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            await bridge.close_all_clients(code=1001)
+            bridge.detach_loop()
 
     app = FastAPI(title="J.A.R.V.I.S. HUD", lifespan=lifespan)
 
@@ -282,7 +328,8 @@ def create_app(bridge: HudBridge) -> FastAPI:
         await websocket.accept()
         bridge._clients.add(websocket)
         try:
-            await websocket.send_text(json.dumps(bridge.snapshot()))
+            snap = await asyncio.to_thread(bridge.snapshot)
+            await websocket.send_text(json.dumps(snap))
             while True:
                 raw = await websocket.receive_text()
                 try:
@@ -328,10 +375,17 @@ def create_app(bridge: HudBridge) -> FastAPI:
                     elif action == "reset" and bridge.on_reset_session:
                         bridge.on_reset_session()
                     elif action == "check_connection" and bridge.on_check_connection:
-                        def _run_check() -> None:
-                            res = bridge.on_check_connection()  # type: ignore[misc]
-                            bridge._emit({"type": "connection_status", **res})
-                        threading.Thread(target=_run_check, daemon=True).start()
+                        if not bridge._check_inflight:
+                            bridge._check_inflight = True
+
+                            def _run_check() -> None:
+                                try:
+                                    res = bridge.on_check_connection()  # type: ignore[misc]
+                                    bridge._emit({"type": "connection_status", **res})
+                                finally:
+                                    bridge._check_inflight = False
+
+                            threading.Thread(target=_run_check, daemon=True).start()
                 except WebSocketDisconnect:
                     raise
                 except Exception:

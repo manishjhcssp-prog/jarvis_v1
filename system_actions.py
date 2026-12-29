@@ -68,20 +68,34 @@ def _tap_vk(vk_code: int, times: int = 1, delay: float = 0.015) -> None:
 _ps_cpu_primed = False
 _last_active_win_title = ""
 _last_active_win_at = 0.0
+_last_slow_stats_at = 0.0
+_cached_disk_free_gb = 0.0
+_cached_disk_percent = 0.0
+_cached_battery_percent: Optional[int] = None
+_cached_battery_plugged: Optional[bool] = None
+_boot_ts = psutil.boot_time()
 _this_proc = psutil.Process(os.getpid())
 
 
 def get_system_status() -> dict[str, Any]:
     """Return live CPU, RAM, disk, battery, process RSS, thread count, and active window details."""
     global _ps_cpu_primed, _last_active_win_title, _last_active_win_at
+    global _last_slow_stats_at, _cached_disk_free_gb, _cached_disk_percent
+    global _cached_battery_percent, _cached_battery_plugged
     if not _ps_cpu_primed:
         psutil.cpu_percent(interval=None)
         _ps_cpu_primed = True
     cpu = round(psutil.cpu_percent(interval=None), 1)
     mem = psutil.virtual_memory()
-    disk = psutil.disk_usage("C:\\")
-    battery = psutil.sensors_battery()
     now_m = time.monotonic()
+    if now_m - _last_slow_stats_at >= 10.0 or _last_slow_stats_at == 0.0:
+        _last_slow_stats_at = now_m
+        disk = psutil.disk_usage("C:\\")
+        _cached_disk_free_gb = round(disk.free / (1024**3), 1)
+        _cached_disk_percent = round(disk.percent, 1)
+        battery = psutil.sensors_battery()
+        _cached_battery_percent = round(battery.percent) if battery else None
+        _cached_battery_plugged = bool(battery.power_plugged) if battery else None
     if now_m - _last_active_win_at >= 2.0:
         _last_active_win_at = now_m
         try:
@@ -90,8 +104,7 @@ def get_system_status() -> dict[str, Any]:
         except Exception:
             _last_active_win_title = ""
 
-    boot_ts = psutil.boot_time()
-    uptime_hours = round((time.time() - boot_ts) / 3600.0, 1)
+    uptime_hours = round((time.time() - _boot_ts) / 3600.0, 1)
     proc_rss_mb = round(_this_proc.memory_info().rss / (1024**2), 1)
 
     return {
@@ -101,14 +114,41 @@ def get_system_status() -> dict[str, Any]:
         "memory_total_gb": round(mem.total / (1024**3), 2),
         "app_rss_mb": proc_rss_mb,
         "thread_count": _this_proc.num_threads(),
-        "disk_free_gb": round(disk.free / (1024**3), 1),
-        "disk_percent": round(disk.percent, 1),
-        "battery_percent": round(battery.percent) if battery else None,
-        "battery_plugged": bool(battery.power_plugged) if battery else None,
+        "disk_free_gb": _cached_disk_free_gb,
+        "disk_percent": _cached_disk_percent,
+        "battery_percent": _cached_battery_percent,
+        "battery_plugged": _cached_battery_plugged,
         "uptime_hours": uptime_hours,
         "active_window": _last_active_win_title,
         "local_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
+
+
+def cleanup_old_captures(max_files: int = 50, max_age_hours: float = 72.0) -> int:
+    """Safely prune old auto-generated capture PNGs inside captures/ only."""
+    if not config.CAPTURES_DIR.exists():
+        return 0
+    prefixes = ("screen_", "win_", "numbers_")
+    try:
+        files = [
+            p
+            for p in config.CAPTURES_DIR.iterdir()
+            if p.is_file() and p.suffix.lower() == ".png" and p.name.startswith(prefixes)
+        ]
+        files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    except Exception:
+        return 0
+
+    cutoff = time.time() - (max_age_hours * 3600.0)
+    removed = 0
+    for idx, p in enumerate(files):
+        try:
+            if idx >= max_files or p.stat().st_mtime < cutoff:
+                p.unlink(missing_ok=True)
+                removed += 1
+        except Exception:
+            pass
+    return removed
 
 
 def control_volume(action: str, level: Optional[int] = None, steps: int = 5) -> dict[str, Any]:

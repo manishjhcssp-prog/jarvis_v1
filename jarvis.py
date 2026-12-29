@@ -40,6 +40,7 @@ class JarvisApp:
         self._hud_server = None
         self._hud_thread: Optional[threading.Thread] = None
         self._voice_thread: Optional[threading.Thread] = None
+        self._shutdown_done: bool = False
 
         self.brain = JarvisBrain()
         self.voice_out = audio.VoiceOutput(voice=self.brain.voice)
@@ -412,6 +413,7 @@ class JarvisApp:
 
         # Keep dedicated Chrome Profile 14 (Browsentic) running whenever Jarvis is active
         threading.Thread(target=system_actions.ensure_jarvis_chrome_running, daemon=True).start()
+        threading.Thread(target=system_actions.cleanup_old_captures, daemon=True).start()
 
         self._ensure_ui_control_started()
 
@@ -423,9 +425,14 @@ class JarvisApp:
         self.shutdown()
 
     def shutdown(self) -> None:
-        """Gracefully stop background workers, audio, hotkey listener, HUD server, and CLI worker."""
+        """Gracefully stop background workers, timers, audio, hotkey listener, HUD server, and CLI worker."""
+        if self._shutdown_done:
+            return
+        self._shutdown_done = True
         self.stop_event.set()
         self.voice_out.stop()
+        system_actions.register_timer_callback(None)
+        system_actions.cancel_timer("all")
         if self._hud_server is not None:
             try:
                 self._hud_server.should_exit = True
@@ -436,6 +443,9 @@ class JarvisApp:
             self._voice_thread.join(timeout=2.0)
         if self._hud_thread is not None and self._hud_thread.is_alive():
             self._hud_thread.join(timeout=2.0)
+        self._voice_thread = None
+        self._hud_thread = None
+        self._hud_server = None
         self.brain.close_persistent_agy()
         console.print("[cyan]Jarvis offline.[/cyan]")
 
@@ -483,7 +493,10 @@ def main() -> None:
         app.hud.set_voice(args.voice)
 
     if args.once:
-        app.handle_command(args.once, speak_reply=not args.no_voice)
+        try:
+            app.handle_command(args.once, speak_reply=not args.no_voice)
+        finally:
+            app.shutdown()
         sys.exit(0)
 
     app.run(open_hud=args.open_hud)
