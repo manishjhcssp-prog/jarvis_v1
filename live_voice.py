@@ -16,14 +16,17 @@ Features:
 from __future__ import annotations
 
 import asyncio
+import math
 import queue
 import threading
 import time
 from typing import Callable, Optional
 
 import numpy as np
+from scipy.signal import resample_poly
 import sounddevice as sd
 
+from audio import _resample_to_16k
 from brain import _redact_secrets
 import config
 
@@ -91,6 +94,7 @@ class GeminiLiveSession:
         mic_lock: Optional[threading.Lock] = None,
         input_device: Optional[int] = None,
         input_sample_rate: int = 16000,
+        input_channels: int = 1,
         voice_name: Optional[str] = None,
         audio_output: Optional[str] = None,
     ) -> None:
@@ -104,9 +108,13 @@ class GeminiLiveSession:
         self._on_interrupt = on_interrupt
         self._mic_lock = mic_lock
         self._input_device = input_device
-        self._input_sample_rate = input_sample_rate
+        self._input_sample_rate = int(input_sample_rate or 16000)
+        self._input_channels = max(1, int(input_channels or 1))
         self._voice_name = voice_name or config.load_live_voice()
         self._audio_output = (audio_output or config.load_live_audio_output()).lower()
+        self.mic_frames_sent: int = 0
+        self.audio_chunks_played: int = 0
+        self.output_sample_rate: int = config.GEMINI_LIVE_OUT_SAMPLE_RATE
         self._stop_event = threading.Event()
         self._muted = False
         self._active = False
@@ -339,40 +347,70 @@ class GeminiLiveSession:
         self._last_activity = time.monotonic()
         self._on_state("LISTENING", "Muted" if self._muted else "Gemini Live active — speak freely...")
 
-        # Speaker playback thread (24 kHz int16 mono) with RMS lip-sync tap & echo tail timestamp
-        def _speaker_worker() -> None:
+        # Speaker playback thread: prefer 24 kHz; if rejected, fall back to speaker native rate with resampling
+        def _open_speaker_stream():
+            target_sr = config.GEMINI_LIVE_OUT_SAMPLE_RATE
             try:
-                with sd.OutputStream(
-                    samplerate=config.GEMINI_LIVE_OUT_SAMPLE_RATE,
-                    channels=1,
-                    dtype="int16",
-                    blocksize=1200,
-                ) as out_stream:
-                    while not self._stop_event.is_set():
-                        try:
-                            chunk = self._out_q.get(timeout=0.08)
-                        except queue.Empty:
-                            if self._model_speaking:
-                                self._model_speaking = False
-                                self._last_playback_end = time.monotonic()
-                                self._on_level(0.0)
-                                self._on_state("LISTENING", "Muted" if self._muted else "Gemini Live listening...")
-                            continue
-                        if chunk is None or self._stop_event.is_set():
-                            break
-                        samples = np.frombuffer(chunk, dtype=np.int16)
-                        if len(samples) == 0:
-                            continue
-                        if not self._model_speaking:
-                            self._model_speaking = True
-                            self._on_state("SPEAKING", "Gemini Live speaking...")
-                        rms = float(np.sqrt(np.mean(np.square(samples.astype(np.float32) / 32768.0))))
-                        self._on_level(min(1.0, rms * 5.0))
+                stream = sd.OutputStream(samplerate=target_sr, channels=1, dtype="int16", blocksize=1200)
+                stream.start()
+                return stream, target_sr
+            except Exception:
+                out_info = sd.query_devices(sd.default.device[1]) if sd.default.device[1] is not None else sd.query_devices(kind="output")
+                native_sr = int(round(out_info.get("default_samplerate") or 48000))
+                block = max(256, int(round(native_sr * 0.05)))
+                stream = sd.OutputStream(samplerate=native_sr, channels=1, dtype="float32", blocksize=block)
+                stream.start()
+                return stream, native_sr
+
+        def _resample_out(samples_i16: np.ndarray, from_sr: int, to_sr: int) -> np.ndarray:
+            f = samples_i16.astype(np.float32) / 32768.0
+            if from_sr == to_sr or len(f) == 0:
+                return f
+            g = math.gcd(from_sr, to_sr)
+            return resample_poly(f, to_sr // g, from_sr // g).astype(np.float32)
+
+        def _speaker_worker() -> None:
+            out_stream = None
+            try:
+                out_stream, out_sr = _open_speaker_stream()
+                self.output_sample_rate = out_sr
+                use_i16 = out_sr == config.GEMINI_LIVE_OUT_SAMPLE_RATE
+                while not self._stop_event.is_set():
+                    try:
+                        chunk = self._out_q.get(timeout=0.08)
+                    except queue.Empty:
+                        if self._model_speaking:
+                            self._model_speaking = False
+                            self._last_playback_end = time.monotonic()
+                            self._on_level(0.0)
+                            self._on_state("LISTENING", "Muted" if self._muted else "Gemini Live listening...")
+                        continue
+                    if chunk is None or self._stop_event.is_set():
+                        break
+                    samples = np.frombuffer(chunk, dtype=np.int16)
+                    if len(samples) == 0:
+                        continue
+                    if not self._model_speaking:
+                        self._model_speaking = True
+                        self._on_state("SPEAKING", "Gemini Live speaking...")
+                    rms = float(np.sqrt(np.mean(np.square(samples.astype(np.float32) / 32768.0))))
+                    self._on_level(min(1.0, rms * 5.0))
+                    if use_i16:
                         out_stream.write(samples.reshape(-1, 1))
-                        self._last_activity = time.monotonic()
+                    else:
+                        resampled = _resample_out(samples, config.GEMINI_LIVE_OUT_SAMPLE_RATE, out_sr)
+                        out_stream.write(resampled.reshape(-1, 1))
+                    self.audio_chunks_played += 1
+                    self._last_activity = time.monotonic()
             except Exception:
                 pass
             finally:
+                if out_stream is not None:
+                    try:
+                        out_stream.stop()
+                        out_stream.close()
+                    except Exception:
+                        pass
                 self._last_playback_end = time.monotonic()
                 self._model_speaking = False
                 self._on_level(0.0)
@@ -380,16 +418,18 @@ class GeminiLiveSession:
         spk_thread = threading.Thread(target=_speaker_worker, daemon=True)
         spk_thread.start()
 
-        # Mic capture stream (16 kHz int16 mono) with mute + echo suppression
+        # Mic capture stream at native device rate/channels, resampled to 16 kHz mono int16 for Gemini Live
         def _mic_cb(indata, frames, time_info, status) -> None:
             if self._stop_event.is_set() or self._muted or self._in_echo_guard():
                 return
-            pcm = (np.clip(indata[:, 0], -1.0, 1.0) * 32767.0).astype(np.int16)
-            rms = float(np.sqrt(np.mean(np.square(indata[:, 0]))))
+            mono = np.mean(indata, axis=1) if indata.ndim > 1 and indata.shape[1] > 1 else indata[:, 0]
+            mono_16k = _resample_to_16k(mono, self._input_sample_rate)
+            rms = float(np.sqrt(np.mean(np.square(mono_16k)))) if len(mono_16k) else 0.0
             if rms > 0.015:
                 self._last_activity = time.monotonic()
                 if not self._model_speaking:
                     self._on_level(min(1.0, rms * 4.0))
+            pcm = (np.clip(mono_16k, -1.0, 1.0) * 32767.0).astype(np.int16)
             data = pcm.tobytes()
             try:
                 loop.call_soon_threadsafe(lambda b=data: mic_q.put_nowait(b) if not mic_q.full() else None)
@@ -416,6 +456,7 @@ class GeminiLiveSession:
                 await session.send_realtime_input(
                     audio=types.Blob(data=data, mime_type="audio/pcm;rate=16000")
                 )
+                self.mic_frames_sent += 1
 
         bg_tool_tasks: set[asyncio.Task] = set()
 
@@ -516,15 +557,16 @@ class GeminiLiveSession:
         acquired = False
         try:
             if self._mic_lock is not None:
-                acquired = self._mic_lock.acquire(timeout=2.0)
+                acquired = self._mic_lock.acquire(timeout=4.0)
                 if not acquired:
                     return "stopped"
+            in_block = max(256, int(round(self._input_sample_rate * 0.08)))
             with sd.InputStream(
                 device=self._input_device,
-                samplerate=16000,
-                channels=1,
+                samplerate=self._input_sample_rate,
+                channels=self._input_channels,
                 dtype="float32",
-                blocksize=1600,
+                blocksize=in_block,
                 callback=_mic_cb,
             ):
                 t_send = asyncio.create_task(_send_mic())

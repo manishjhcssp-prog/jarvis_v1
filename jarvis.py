@@ -288,6 +288,8 @@ class JarvisApp:
                 on_interrupt=self.brain.cancel_current,
                 mic_lock=self.speech_in._mic_lock if self.speech_in is not None else None,
                 input_device=self.speech_in.device_idx if self.speech_in is not None else None,
+                input_sample_rate=self.speech_in.native_sr if self.speech_in is not None else 16000,
+                input_channels=self.speech_in.native_ch if self.speech_in is not None else 1,
                 voice_name=config.load_live_voice(),
                 audio_output=config.load_live_audio_output(),
             )
