@@ -208,6 +208,60 @@ def test_live_ux_controls_echo_and_config() -> None:
     print("LIVE_UX_CONTROLS_ECHO_AND_CONFIG: PASS")
 
 
+def test_real_speech_input_and_live_startup_error() -> None:
+    import audio
+
+    # 1. Use the REAL SpeechInput class (not a mock!) — fails on old _device_idx bug
+    real_si = audio.SpeechInput()
+    assert hasattr(real_si, "device_idx") and hasattr(real_si, "_mic_lock")
+
+    app = jarvis.JarvisApp(enable_voice=False, enable_hud=False)
+    app.speech_in = real_si
+    captured = {}
+
+    orig_run_blocking = live_voice.GeminiLiveSession.run_blocking
+
+    def _fake_run_blocking(self, initial_text: str = "") -> str:
+        captured["input_device"] = self._input_device
+        captured["mic_lock"] = self._mic_lock
+        return "stopped"
+
+    live_voice.GeminiLiveSession.run_blocking = _fake_run_blocking  # type: ignore[method-assign]
+    try:
+        res = app._run_live_session()
+        assert res == "stopped", res
+        assert captured["input_device"] == real_si.device_idx
+        assert captured["mic_lock"] is real_si._mic_lock
+    finally:
+        live_voice.GeminiLiveSession.run_blocking = orig_run_blocking  # type: ignore[method-assign]
+
+    # 2. Single-flight guard: second concurrent start is ignored
+    app._live_starting = True
+    assert app._run_live_session() == "already_active"
+    app._live_starting = False
+
+    # 3. Voice loop / app survives a Live startup error and returns to AGY
+    orig_cls = live_voice.GeminiLiveSession
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("simulated Live init crash")
+
+    live_voice.GeminiLiveSession = _boom  # type: ignore[assignment]
+    try:
+        app._voice_mode = "api"
+        res_err = app._run_live_session()
+        assert res_err == "fallback", res_err
+        assert app._voice_mode == "agy"
+        assert app.hud.voice_mode == "agy"
+        assert app._live_starting is False and app._live_session is None
+        assert any("simulated live init crash" in m["text"].lower() for m in app.hud.messages)
+    finally:
+        live_voice.GeminiLiveSession = orig_cls  # type: ignore[assignment]
+        app.shutdown()
+
+    print("REAL_SPEECH_INPUT_AND_LIVE_ERROR_SURVIVAL: PASS")
+
+
 if __name__ == "__main__":
     test_mode_persistence_and_default()
     test_single_tool_only_and_idempotency()
@@ -215,4 +269,5 @@ if __name__ == "__main__":
     test_missing_key_fallback_and_stop_on_switch()
     test_ws_voice_mode_toggle()
     test_live_ux_controls_echo_and_config()
+    test_real_speech_input_and_live_startup_error()
     print("ALL_PHASE8_UNIT_TESTS: PASS")

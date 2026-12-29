@@ -126,6 +126,7 @@ class JarvisApp:
         self._voice_mode: str = config.load_voice_mode()
         self.hud.voice_mode = self._voice_mode
         self._live_session: Optional[live_voice.GeminiLiveSession] = None
+        self._live_starting: bool = False
         self._live_lock = threading.Lock()
 
         self._wire_hud()
@@ -263,30 +264,46 @@ class JarvisApp:
             sess.set_audio_output(clean)
 
     def _run_live_session(self, initial_text: str = "") -> str:
-        self._stop_live_session()
-        self.voice_out.stop()
-        sess = live_voice.GeminiLiveSession(
-            run_task=lambda instr: self.brain.ask(instr, origin="voice").text,
-            on_state=self.hud.set_state,
-            on_level=self.hud.set_level,
-            on_transcript=lambda role, text: self.hud.add_message(role, text, meta="live") if text else None,
-            on_caption=self.hud.emit_live_caption,
-            on_status_change=self.hud.set_live_status,
-            on_fallback_to_agy=self._fallback_to_agy,
-            on_interrupt=self.brain.cancel_current,
-            mic_lock=self.speech_in._mic_lock if self.speech_in is not None else None,
-            input_device=self.speech_in._device_idx if self.speech_in is not None else None,
-            voice_name=config.load_live_voice(),
-            audio_output=config.load_live_audio_output(),
-        )
+        # Enforce strictly one Live session starting or running at a time
         with self._live_lock:
-            self._live_session = sess
+            if self._live_starting or (self._live_session is not None and self._live_session.is_active):
+                _LOG.info("Live session already active/starting; ignoring duplicate start.")
+                return "already_active"
+            self._live_starting = True
+
+        sess: Optional[live_voice.GeminiLiveSession] = None
         try:
+            self.voice_out.stop()
+            sess = live_voice.GeminiLiveSession(
+                run_task=lambda instr: self.brain.ask(instr, origin="voice").text,
+                on_state=self.hud.set_state,
+                on_level=self.hud.set_level,
+                on_transcript=lambda role, text: self.hud.add_message(role, text, meta="live") if text else None,
+                on_caption=self.hud.emit_live_caption,
+                on_status_change=lambda active, muted, detail: (
+                    _LOG.info("Live status: active=%s muted=%s %s", active, muted, detail),
+                    self.hud.set_live_status(active, muted, detail),
+                ),
+                on_fallback_to_agy=self._fallback_to_agy,
+                on_interrupt=self.brain.cancel_current,
+                mic_lock=self.speech_in._mic_lock if self.speech_in is not None else None,
+                input_device=self.speech_in.device_idx if self.speech_in is not None else None,
+                voice_name=config.load_live_voice(),
+                audio_output=config.load_live_audio_output(),
+            )
+            with self._live_lock:
+                self._live_session = sess
+                self._live_starting = False
             self.pause_wake_event.set()
             return sess.run_blocking(initial_text=initial_text)
+        except Exception as exc:
+            _LOG.error("Live session crashed: %s", exc)
+            self._fallback_to_agy(f"Gemini Live failed to start ({exc}) — returning to AGY mode.")
+            return "fallback"
         finally:
             with self._live_lock:
-                if self._live_session is sess:
+                self._live_starting = False
+                if sess is not None and self._live_session is sess:
                     self._live_session = None
             if self.hud.wake_enabled and self._voice_mode == "agy":
                 self.pause_wake_event.clear()
